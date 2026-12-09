@@ -12,8 +12,6 @@ use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
-use rayon::prelude::*;
-
 use agg::{Command, Group, Query, Report};
 use model::Agent;
 use time::Day;
@@ -351,8 +349,8 @@ fn run() -> i32 {
     };
     let query = Query {
         command: o.command,
-        since: o.since.clone(),
-        until: o.until.clone(),
+        since: o.since,
+        until: o.until,
     };
 
     let t0 = Instant::now();
@@ -361,10 +359,22 @@ fn run() -> i32 {
     } else {
         o.agents.iter().copied().collect()
     };
-    let report = selected
-        .par_iter()
-        .map(|&a| load(a, &query))
-        .reduce(Report::default, Report::merged);
+    // One OS thread per agent, so each agent's per-file jobs enter the rayon
+    // pool from outside it; nested under a parallel loop over agents, the
+    // default run took ~25 ms longer than Claude alone.
+    let report = std::thread::scope(|s| {
+        let loads: Vec<_> = selected
+            .iter()
+            .map(|&a| {
+                let query = &query;
+                s.spawn(move || load(a, query))
+            })
+            .collect();
+        loads
+            .into_iter()
+            .map(|h| h.join().expect("loaders don't panic"))
+            .fold(Report::default(), Report::merged)
+    });
     let elapsed = t0.elapsed().as_millis();
 
     let stdout = std::io::stdout();
@@ -433,6 +443,11 @@ fn load(agent: Agent, q: &Query) -> Report {
         Agent::Antigravity => antigravity::load(q),
     }
 }
+
+/// Claude's rows own their strings until dedup picks one per message; the
+/// default allocator spent ~5 ms more freeing them after the last file parsed.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     std::process::exit(run());

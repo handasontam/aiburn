@@ -1,110 +1,84 @@
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
 
 use crate::model::Agent;
 
 /// Files under `root`, recursively, with extension `ext`.
 pub fn find_files(root: &Path, ext: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(ft) if ft.is_dir() => stack.push(path),
-                Ok(ft) if ft.is_file() && path.extension().is_some_and(|e| e == ext) => {
-                    out.push(path);
-                }
-                _ => {}
-            }
-        }
-    }
-    out
+    map_files(root, ext, &Path::to_path_buf)
 }
 
-/// Memory stays bounded to one line; files reach ~150 MB. Err means some or
-/// all lines were never delivered.
-pub fn for_each_line<F: FnMut(&[u8])>(path: &Path, mut f: F) -> std::io::Result<()> {
-    let mut reader = BufReader::with_capacity(1 << 16, File::open(path)?);
-    let mut buf = Vec::with_capacity(8192);
-    loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            return Ok(());
+/// `f` of every file under `root` with extension `ext`, run while the walk
+/// goes on (listing ~700 directories first took 5 ms before any file was
+/// read). Subdirectories come last-first, the order of the serial stack walk
+/// this replaced: a message re-logged in two files is credited to the first.
+pub fn map_files<T: Send>(root: &Path, ext: &str, f: &(impl Fn(&Path) -> T + Sync)) -> Vec<T> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => dirs.push(path),
+            Ok(ft) if ft.is_file() && path.extension().is_some_and(|e| e == ext) => {
+                files.push(path);
+            }
+            _ => {}
         }
-        f(&buf);
     }
+    let (mut here, below) = rayon::join(
+        || files.par_iter().map(|p| f(p)).collect::<Vec<T>>(),
+        || {
+            dirs.par_iter()
+                .rev()
+                .flat_map_iter(|d| map_files(d, ext, f))
+                .collect::<Vec<T>>()
+        },
+    );
+    here.extend(below);
+    here
 }
 
-/// Bytes per read in `for_each_line_containing`; the first read is twice this.
-const READ_CHUNK: usize = 1 << 20;
+/// Every line of `data`, newline included.
+pub fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        let rest = data.get(pos..).filter(|r| !r.is_empty())?;
+        let len = memchr::memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
+        pos += len;
+        Some(&rest[..len])
+    })
+}
 
-/// `for_each_line`, but only for lines containing `needle`. A SIMD search runs
-/// over raw chunks, so the bytes of other lines are never split or copied.
-/// Memory stays bounded to one chunk plus the longest line.
-pub fn for_each_line_containing<F: FnMut(&[u8])>(
-    path: &Path,
-    needle: &[u8],
-    mut f: F,
-) -> std::io::Result<()> {
-    let finder = memchr::memmem::Finder::new(needle);
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 2 * READ_CHUNK];
-    let mut filled = 0;
-    // `start` is where the unconsumed line begins and `scan` where searching
-    // resumes. `in_line`: buf[start..] is a line holding the needle whose end
-    // has not been read yet.
-    let (mut start, mut scan, mut in_line) = (0, 0, false);
-    loop {
-        buf.copy_within(start..filled, 0);
-        (filled, scan, start) = (filled - start, scan - start, 0);
-        if buf.len() - filled < READ_CHUNK {
-            buf.resize(buf.len() * 2, 0);
-        }
-        let n = match file.read(&mut buf[filled..]) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            r => r?,
-        };
-        filled += n;
-        let eof = n == 0;
-        let data = &buf[..filled];
-        loop {
-            if !in_line {
-                let Some(off) = finder.find(&data[scan..]) else {
-                    // Keep only the unfinished last line, and re-search just
-                    // enough of it to catch a needle split across chunks.
-                    start = memchr::memrchr(b'\n', &data[start..]).map_or(start, |i| start + i + 1);
-                    scan = filled.saturating_sub(needle.len() - 1).max(start);
-                    break;
-                };
-                let hit = scan + off;
-                start = memchr::memrchr(b'\n', &data[start..hit]).map_or(start, |i| start + i + 1);
-                (scan, in_line) = (hit, true);
-            }
-            match memchr::memchr(b'\n', &data[scan..]) {
-                Some(i) => {
-                    let end = scan + i + 1;
-                    f(&data[start..end]);
-                    (start, scan, in_line) = (end, end, false);
-                }
-                None => {
-                    if eof {
-                        f(&data[start..]);
-                    }
-                    scan = filled;
-                    break;
-                }
-            }
-        }
-        if eof {
-            return Ok(());
-        }
-    }
+/// The file's bytes, mapped rather than read. Over 4 GB of logs, mapping with
+/// a read-ahead hint costs ~1/3 less CPU than `read()` into a buffer, which
+/// copies every byte and was the largest cost in profiles. Logs are only
+/// appended to: truncating one while it is mapped would crash with SIGBUS.
+pub fn map_file(path: &Path) -> std::io::Result<memmap2::Mmap> {
+    let file = File::open(path)?;
+    // SAFETY: see above; the mapping is read-only and dropped after the scan.
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    let _ = map.advise(memmap2::Advice::WillNeed);
+    Ok(map)
+}
+
+/// Lines of `data` containing `needle`, newline included. Only the SIMD
+/// search touches the bytes of other lines.
+pub fn lines_containing<'a, 'n>(
+    data: &'a [u8],
+    needle: &'n memchr::memmem::Finder<'n>,
+) -> impl Iterator<Item = &'a [u8]> + use<'a, 'n> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        let hit = pos + needle.find(&data[pos..])?;
+        let start = memchr::memrchr(b'\n', &data[pos..hit]).map_or(pos, |i| pos + i + 1);
+        pos = memchr::memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
+        Some(&data[start..pos])
+    })
 }
 
 pub fn home() -> Option<PathBuf> {
@@ -112,7 +86,9 @@ pub fn home() -> Option<PathBuf> {
 }
 
 pub fn basename(p: &str) -> String {
-    p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()
+    // Bytes, not a char pattern: this runs once per Claude row.
+    let start = p.bytes().rposition(|b| b == b'/' || b == b'\\');
+    p[start.map_or(0, |i| i + 1)..].to_string()
 }
 
 pub fn file_stem(path: &Path) -> String {
@@ -269,55 +245,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn line_scan_matches_naive_split_across_chunk_boundaries() {
-        // Several MB of random lines, one needle split by the first read's
-        // end, a line longer than the buffer so it must grow, and a last line
-        // without a newline. A lost, cut or doubled line changes totals.
+    fn line_iterators_match_a_naive_split() {
+        // Needles at line starts and ends, twice in one line, and on a last
+        // line without a newline. A lost, cut or doubled line changes totals.
         let needle = b"\"input_tokens\"";
         let mut seed = 7u64;
         let mut rand = |n: u64| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 33) % n
         };
-        let mut content = Vec::new();
-        let split_at = 2 * READ_CHUNK - 5;
-        for i in 0..6_000 {
-            if content.len() + 1_600 > split_at && content.len() < split_at {
-                content.resize(split_at, b'a');
-                content.extend_from_slice(needle);
-                content.push(b'\n');
-            }
-            let len = if i == 3_000 {
-                2_500_000
-            } else {
-                rand(1_500) as usize
-            };
+        let mut data = Vec::new();
+        for _ in 0..3_000 {
+            let len = rand(300) as usize;
             let mut line: Vec<u8> = (0..len).map(|_| b'a' + rand(26) as u8).collect();
-            if i == 3_000 || rand(3) == 0 {
-                let at = if i == 3_000 {
-                    len - 10
-                } else {
-                    rand(len as u64 + 1) as usize
-                };
+            for _ in 0..rand(3) {
+                let at = [0, len, rand(len as u64 + 1) as usize][rand(3) as usize];
                 line.splice(at..at, needle.iter().copied());
             }
-            content.extend_from_slice(&line);
-            content.push(b'\n');
+            data.extend_from_slice(&line);
+            data.push(b'\n');
         }
-        content.extend_from_slice(b"tail ");
-        content.extend_from_slice(needle);
-
-        let path = std::env::temp_dir().join("aiburn-test-line-scan.jsonl");
-        std::fs::write(&path, &content).unwrap();
-        let mut got: Vec<Vec<u8>> = Vec::new();
-        for_each_line_containing(&path, needle, |l| got.push(l.to_vec())).unwrap();
-        let _ = std::fs::remove_file(&path);
-        let want: Vec<&[u8]> = content
+        data.extend_from_slice(b"tail ");
+        data.extend_from_slice(needle);
+        let finder = memchr::memmem::Finder::new(needle);
+        let got: Vec<&[u8]> = lines_containing(&data, &finder).collect();
+        let want: Vec<&[u8]> = data
             .split_inclusive(|&b| b == b'\n')
             .filter(|l| memchr::memmem::find(l, needle).is_some())
             .collect();
         assert!(want.len() > 1_000);
         assert!(got == want, "{} lines, want {}", got.len(), want.len());
+        let all: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
+        assert!(lines(&data).eq(all), "lines");
+        assert_eq!(lines(b"").count(), 0);
+    }
+
+    #[test]
+    fn walk_order_matches_the_serial_stack_walk() {
+        // Dedup credits a message re-logged in two files to the one walked
+        // first, so reordering the walk moves usage between sessions.
+        fn stack_walk(root: &Path, ext: &str) -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == ext) {
+                        out.push(path);
+                    }
+                }
+            }
+            out
+        }
+        let root = std::env::temp_dir().join("aiburn-test-walk-order");
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["a/x/y", "a/z", "b", "c/w", "d"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "1.jsonl",
+            "2.jsonl",
+            "a/3.jsonl",
+            "a/x/4.jsonl",
+            "a/x/y/5.jsonl",
+        ]
+        .into_iter()
+        .chain([
+            "a/z/6.jsonl",
+            "b/7.jsonl",
+            "c/8.jsonl",
+            "c/w/9.jsonl",
+            "d/10.jsonl",
+        ])
+        .chain(["skip.txt", "a/skip.json"])
+        {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let want = stack_walk(&root, "jsonl");
+        assert_eq!(want.len(), 10);
+        assert_eq!(find_files(&root, "jsonl"), want);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

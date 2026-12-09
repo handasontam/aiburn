@@ -1,6 +1,10 @@
 //! Timestamp handling without `chrono`: parse RFC3339 (UTC `…Z`) by hand and
 //! convert to the system-local date via `libc::localtime_r`.
 
+use std::cell::RefCell;
+
+use rustc_hash::FxHashMap;
+
 /// Days from the civil date to the Unix epoch (Howard Hinnant's algorithm).
 pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -24,24 +28,33 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn local_ymd(secs: i64) -> (i64, u32, u32) {
-    let t = secs as libc::time_t;
-    let mut tmv: libc::tm = unsafe { std::mem::zeroed() };
-    let res = unsafe { libc::localtime_r(&t, &mut tmv) };
-    if res.is_null() {
-        let (y, m, d) = civil_from_days(secs.div_euclid(86400));
-        return (y, m, d);
+/// Seconds east of UTC at `secs`. `localtime_r` takes a process-wide lock and
+/// rereads `TZ` on every call, which made it the main source of contention
+/// across scan threads. Zone offsets are whole quarter hours and change on
+/// quarter hours, so each thread asks once per quarter hour it sees.
+fn utc_offset(secs: i64) -> i64 {
+    thread_local! {
+        static OFFSETS: RefCell<FxHashMap<i64, i64>> = RefCell::new(FxHashMap::default());
     }
-    (
-        tmv.tm_year as i64 + 1900,
-        (tmv.tm_mon + 1) as u32,
-        tmv.tm_mday as u32,
-    )
+    let quarter = secs.div_euclid(900);
+    OFFSETS.with(|o| {
+        *o.borrow_mut().entry(quarter).or_insert_with(|| {
+            let t = (quarter * 900) as libc::time_t;
+            let mut tmv: libc::tm = unsafe { std::mem::zeroed() };
+            let res = unsafe { libc::localtime_r(&t, &mut tmv) };
+            if res.is_null() {
+                0
+            } else {
+                tmv.tm_gmtoff as i64
+            }
+        })
+    })
 }
 
-/// A local calendar date, YYYY-MM-DD, so string order is date order.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct Day(String);
+/// A local calendar date, YYYY-MM-DD, so byte order is date order. Inline
+/// rather than a `String`: every usage row carries one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Day([u8; 10]);
 
 impl Day {
     pub fn parse(s: &str) -> Option<Day> {
@@ -50,19 +63,24 @@ impl Day {
                 4 | 7 => b == b'-',
                 _ => b.is_ascii_digit(),
             });
-        shaped.then(|| Day(s.to_string()))
+        shaped.then(|| Day(s.as_bytes().try_into().unwrap()))
     }
 
     pub fn month(&self) -> &str {
-        &self.0[..7]
+        &self.as_str()[..7]
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.0).unwrap()
     }
 }
 
 pub fn parse_ts(ts: &str) -> Option<(i64, Day)> {
+    utc_ms(ts).map(|ms| (ms, local_day(ms)))
+}
+
+/// Unix milliseconds of an RFC3339 UTC timestamp.
+pub fn utc_ms(ts: &str) -> Option<i64> {
     let b = ts.as_bytes();
     if b.len() < 19 {
         return None;
@@ -82,14 +100,21 @@ pub fn parse_ts(ts: &str) -> Option<(i64, Day)> {
         }
     }
 
-    let ms = (days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s) * 1000 + frac;
-    Some((ms, local_day(ms)))
+    Some((days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s) * 1000 + frac)
 }
 
 /// The system-local calendar date of a Unix-epoch millisecond instant.
 pub fn local_day(ms: i64) -> Day {
-    let (y, m, d) = local_ymd(ms.div_euclid(1000));
-    Day(format!("{y:04}-{m:02}-{d:02}"))
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = civil_from_days((secs + utc_offset(secs)).div_euclid(86400));
+    let mut b = [b'-'; 10];
+    for (at, width, mut v) in [(0, 4, y as u32), (5, 2, m), (8, 2, d)] {
+        for k in (at..at + width).rev() {
+            b[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    Day(b)
 }
 
 pub fn iso_from_ms(ms: i64) -> String {
@@ -117,6 +142,25 @@ mod tests {
             123
         );
         assert_eq!(parse_ts("2026-01-01T00:00:00.000Z").unwrap().0 - base, 0);
+    }
+
+    #[test]
+    fn cached_offsets_give_localtime_dates() {
+        // Every 7 minutes over a year, so DST changes in the test's zone and
+        // quarter-hour cache boundaries are both crossed.
+        let start = 1_767_225_600; // 2026-01-01T00:00:00Z
+        for secs in (start..start + 366 * 86_400).step_by(420) {
+            let t = secs as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            assert!(!unsafe { libc::localtime_r(&t, &mut tm) }.is_null());
+            let want = format!(
+                "{:04}-{:02}-{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday
+            );
+            assert_eq!(local_day(secs * 1000).as_str(), want, "{secs}");
+        }
     }
 
     #[test]

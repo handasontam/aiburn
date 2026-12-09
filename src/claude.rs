@@ -1,25 +1,28 @@
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::agg::{Query, Report};
 use crate::json::P;
 use crate::model::{Agent, ServiceTier, Tokens, UsageRow};
 use crate::pricing::tiered_model;
-use crate::time::parse_ts;
-use crate::util::{basename, file_stem, find_files, for_each_line_containing, home};
+use crate::time::{local_day, utc_ms};
+use crate::util::{basename, file_stem, home, lines_containing, map_file, map_files};
 
+/// One line's fields, borrowed from the mapped file.
 #[derive(Default)]
-struct Extract {
-    typ: Option<String>,
-    timestamp: Option<String>,
-    request_id: Option<String>,
-    session_id: Option<String>,
-    cwd: Option<String>,
-    msg_id: Option<String>,
-    model: Option<String>,
+struct Extract<'a> {
+    typ: Option<Cow<'a, str>>,
+    timestamp: Option<Cow<'a, str>>,
+    request_id: Option<Cow<'a, str>>,
+    session_id: Option<Cow<'a, str>>,
+    cwd: Option<Cow<'a, str>>,
+    msg_id: Option<Cow<'a, str>>,
+    model: Option<Cow<'a, str>>,
     input: u64,
     output: u64,
     cache_creation_flat: u64,
@@ -30,24 +33,24 @@ struct Extract {
     has_usage: bool,
 }
 
-fn parse_usage(p: &mut P, e: &mut Extract) {
+fn parse_usage<'a>(p: &mut P<'a>, e: &mut Extract<'a>) {
     e.has_usage = true;
     if !p.enter_obj() {
         return;
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "input_tokens" => e.input = p.u64().unwrap_or(0),
-            "output_tokens" => e.output = p.u64().unwrap_or(0),
-            "cache_creation_input_tokens" => e.cache_creation_flat = p.u64().unwrap_or(0),
-            "cache_read_input_tokens" => e.cache_read = p.u64().unwrap_or(0),
-            "speed" => e.speed = ServiceTier::from_name(&p.str_opt().unwrap_or_default()),
-            "cache_creation" => {
+            b"input_tokens" => e.input = p.u64().unwrap_or(0),
+            b"output_tokens" => e.output = p.u64().unwrap_or(0),
+            b"cache_creation_input_tokens" => e.cache_creation_flat = p.u64().unwrap_or(0),
+            b"cache_read_input_tokens" => e.cache_read = p.u64().unwrap_or(0),
+            b"speed" => e.speed = ServiceTier::from_name(&p.str_ref().unwrap_or_default()),
+            b"cache_creation" => {
                 if p.enter_obj() {
                     while let Some(kk) = p.obj_next() {
                         match kk {
-                            "ephemeral_5m_input_tokens" => e.cache_5m = p.u64().unwrap_or(0),
-                            "ephemeral_1h_input_tokens" => e.cache_1h = p.u64().unwrap_or(0),
+                            b"ephemeral_5m_input_tokens" => e.cache_5m = p.u64().unwrap_or(0),
+                            b"ephemeral_1h_input_tokens" => e.cache_1h = p.u64().unwrap_or(0),
                             _ => p.skip(),
                         }
                     }
@@ -58,21 +61,21 @@ fn parse_usage(p: &mut P, e: &mut Extract) {
     }
 }
 
-fn parse_message(p: &mut P, e: &mut Extract) {
+fn parse_message<'a>(p: &mut P<'a>, e: &mut Extract<'a>) {
     if !p.enter_obj() {
         return;
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "id" => e.msg_id = p.str_opt(),
-            "model" => e.model = p.str_opt(),
-            "usage" => parse_usage(p, e),
+            b"id" => e.msg_id = p.str_ref(),
+            b"model" => e.model = p.str_ref(),
+            b"usage" => parse_usage(p, e),
             _ => p.skip(),
         }
     }
 }
 
-fn parse_line(bytes: &[u8]) -> Option<Extract> {
+fn parse_line(bytes: &[u8]) -> Option<Extract<'_>> {
     let mut p = P::new(bytes);
     let mut e = Extract::default();
     if !p.enter_obj() {
@@ -80,34 +83,65 @@ fn parse_line(bytes: &[u8]) -> Option<Extract> {
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "type" => e.typ = p.str_opt(),
-            "timestamp" => e.timestamp = p.str_opt(),
-            "requestId" => e.request_id = p.str_opt(),
-            "sessionId" => e.session_id = p.str_opt(),
-            "cwd" => e.cwd = p.str_opt(),
-            "message" => parse_message(&mut p, &mut e),
+            b"type" => e.typ = p.str_ref(),
+            b"timestamp" => e.timestamp = p.str_ref(),
+            b"requestId" => e.request_id = p.str_ref(),
+            b"sessionId" => e.session_id = p.str_ref(),
+            b"cwd" => e.cwd = p.str_ref(),
+            b"message" => parse_message(&mut p, &mut e),
             _ => p.skip(),
         }
     }
     Some(e)
 }
 
+/// A line that passed the filters, still borrowing the file. Most are
+/// streamed duplicates, so owned rows are built only for the survivors.
+struct Usage<'a> {
+    at_ms: i64,
+    session_id: Option<Cow<'a, str>>,
+    cwd: Option<Cow<'a, str>>,
+    model: Cow<'a, str>,
+    speed: ServiceTier,
+    tokens: Tokens,
+}
+
+type Key<'a> = (Cow<'a, str>, Cow<'a, str>);
+
+/// (message id, request id), owned once a row outlives its file's mapping.
+type Id = (String, String);
+
+/// Rows are split by id hash, so dedup across files runs a shard per thread.
+/// Merging per-file maps pairwise instead left the largest merges to run
+/// alone, ~25 ms after the last file was parsed.
+const SHARDS: usize = 16;
+
+fn shard(id: &Id) -> usize {
+    (FxBuildHasher.hash_one(id) % SHARDS as u64) as usize
+}
+
+#[derive(Default)]
 struct Parsed {
-    keyed: HashMap<String, UsageRow>,
+    shards: [Vec<(Id, UsageRow)>; SHARDS],
     keyless: Vec<UsageRow>,
     unreadable: bool,
 }
 
 /// A streamed message is logged once per chunk under the same (message id,
 /// request id) with constant input and growing output; the largest is final.
-fn keep_largest(keyed: &mut HashMap<String, UsageRow>, key: String, row: UsageRow) {
+fn keep_largest<K: Eq + Hash, V>(
+    keyed: &mut FxHashMap<K, V>,
+    key: K,
+    v: V,
+    output: impl Fn(&V) -> u64,
+) {
     match keyed.entry(key) {
-        Entry::Occupied(mut e) if e.get().tokens.output < row.tokens.output => {
-            e.insert(row);
+        Entry::Occupied(mut e) if output(e.get()) < output(&v) => {
+            e.insert(v);
         }
         Entry::Occupied(_) => {}
         Entry::Vacant(e) => {
-            e.insert(row);
+            e.insert(v);
         }
     }
 }
@@ -144,87 +178,128 @@ fn project_from_folder(path: &Path) -> String {
         .to_string()
 }
 
-fn parse_file(path: &Path) -> Parsed {
-    let folder_project = project_from_folder(path);
-    let stem = file_stem(path);
-    let mut out = Parsed {
-        keyed: HashMap::new(),
-        keyless: Vec::new(),
-        unreadable: false,
-    };
+/// A file's usage lines, deduped.
+#[derive(Default)]
+struct Scan<'a> {
+    keyed: FxHashMap<Key<'a>, Usage<'a>>,
+    keyless: Vec<Usage<'a>>,
+}
 
-    let read = for_each_line_containing(path, b"\"input_tokens\"", |line| {
-        let Some(e) = parse_line(line) else { return };
+fn scan(data: &[u8]) -> Scan<'_> {
+    let needle = memchr::memmem::Finder::new(b"\"input_tokens\"");
+    let mut out = Scan::default();
+    for line in lines_containing(data, &needle) {
+        let Some(e) = parse_line(line) else { continue };
         if e.typ.as_deref() != Some("assistant") || !e.has_usage {
-            return;
+            continue;
         }
         let model = match e.model {
-            Some(m) if m != "<synthetic>" => tiered_model(m, e.speed),
-            _ => return,
+            Some(m) if m != "<synthetic>" => m,
+            _ => continue,
         };
-        let Some(ts) = e.timestamp else { return };
-        let Some((ts_ms, date)) = parse_ts(&ts) else {
-            return;
+        let Some(at_ms) = e.timestamp.as_deref().and_then(utc_ms) else {
+            continue;
         };
-
         // Older logs have only the flat field, which is all 5-minute writes.
         let (cw5, cw1h) = if e.cache_5m != 0 || e.cache_1h != 0 {
             (e.cache_5m, e.cache_1h)
         } else {
             (e.cache_creation_flat, 0)
         };
-        let tokens = Tokens {
-            input: e.input,
-            output: e.output,
-            cache_write_5m: cw5,
-            cache_write_1h: cw1h,
-            cache_read: e.cache_read,
-        };
-        let row = UsageRow {
-            agent: Agent::Claude,
-            at_ms: ts_ms,
-            date,
-            session_id: e.session_id.unwrap_or_else(|| stem.clone()),
-            project: e
-                .cwd
-                .as_deref()
-                .map(basename)
-                .unwrap_or_else(|| folder_project.clone()),
+        let usage = Usage {
+            at_ms,
+            session_id: e.session_id,
+            cwd: e.cwd,
             model,
-            tokens,
+            speed: e.speed,
+            tokens: Tokens {
+                input: e.input,
+                output: e.output,
+                cache_write_5m: cw5,
+                cache_write_1h: cw1h,
+                cache_read: e.cache_read,
+            },
         };
-
         match (e.msg_id, e.request_id) {
-            (Some(id), Some(req)) => keep_largest(&mut out.keyed, format!("{id}::{req}"), row),
-            _ => out.keyless.push(row),
+            (Some(id), Some(req)) => {
+                keep_largest(&mut out.keyed, (id, req), usage, |u| u.tokens.output)
+            }
+            _ => out.keyless.push(usage),
         }
-    });
-    out.unreadable = read.is_err();
+    }
     out
 }
 
+fn parse_file(path: &Path) -> Parsed {
+    let Ok(data) = map_file(path) else {
+        return Parsed {
+            unreadable: true,
+            ..Parsed::default()
+        };
+    };
+    let Scan { keyed, keyless } = scan(&data);
+
+    let folder_project = project_from_folder(path);
+    let stem = file_stem(path);
+    let row = |u: Usage| UsageRow {
+        agent: Agent::Claude,
+        at_ms: u.at_ms,
+        date: local_day(u.at_ms),
+        session_id: u.session_id.map_or_else(|| stem.clone(), Cow::into_owned),
+        project: u
+            .cwd
+            .as_deref()
+            .map(basename)
+            .unwrap_or_else(|| folder_project.clone()),
+        model: tiered_model(u.model.into_owned(), u.speed),
+        tokens: u.tokens,
+    };
+    let mut parsed = Parsed {
+        keyless: keyless.into_iter().map(row).collect(),
+        ..Parsed::default()
+    };
+    for ((id, req), u) in keyed {
+        let id = (id.into_owned(), req.into_owned());
+        parsed.shards[shard(&id)].push((id, row(u)));
+    }
+    parsed
+}
+
 pub fn load(q: &Query) -> Report {
-    let files: Vec<PathBuf> = claude_dirs()
+    let parsed: Vec<Parsed> = claude_dirs()
         .iter()
-        .flat_map(|d| find_files(d, "jsonl"))
+        .flat_map(|d| map_files(d, "jsonl", &parse_file))
         .collect();
-    let partials: Vec<Parsed> = files.par_iter().map(|f| parse_file(f)).collect();
-    // Resumed sessions can re-log the same message in another file.
-    let mut keyed: HashMap<String, UsageRow> = HashMap::new();
-    let mut report = Report::default();
-    report.footer.scanned_files = files.len();
-    for p in partials {
-        report.footer.unreadable_files += p.unreadable as usize;
-        for (k, row) in p.keyed {
-            keep_largest(&mut keyed, k, row);
-        }
-        for row in p.keyless {
-            report.add(q, row);
+    let scanned = parsed.len();
+    let mut shards: [Vec<Vec<(Id, UsageRow)>>; SHARDS] = Default::default();
+    let mut keyless = Vec::new();
+    let mut unreadable = 0;
+    for p in parsed {
+        unreadable += p.unreadable as usize;
+        keyless.extend(p.keyless);
+        for (files, rows) in shards.iter_mut().zip(p.shards) {
+            files.push(rows);
         }
     }
-    for row in keyed.into_values() {
-        report.add(q, row);
-    }
+    // Resumed sessions can re-log a message in another file. Each shard
+    // dedups across files in file order, so ties keep the earlier file.
+    let mut report = shards
+        .into_par_iter()
+        .flat_map_iter(|files| {
+            let mut keyed = FxHashMap::default();
+            for (id, row) in files.into_iter().flatten() {
+                keep_largest(&mut keyed, id, row, |r| r.tokens.output);
+            }
+            keyed.into_values()
+        })
+        .chain(keyless)
+        .fold(Report::default, |mut r, row| {
+            r.add(q, row);
+            r
+        })
+        .reduce(Report::default, Report::merged);
+    report.footer.scanned_files = scanned;
+    report.footer.unreadable_files = unreadable;
     report
 }
 
@@ -265,8 +340,10 @@ mod tests {
         std::fs::write(&path, lines.join("\n")).unwrap();
         let parsed = parse_file(&path);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(parsed.keyed.len(), 1);
-        assert_eq!(parsed.keyed["m1::r1"].tokens.output, 120);
+        let keyed: Vec<_> = parsed.shards.iter().flatten().collect();
+        assert_eq!(keyed.len(), 1);
+        assert_eq!(keyed[0].0, ("m1".to_string(), "r1".to_string()));
+        assert_eq!(keyed[0].1.tokens.output, 120);
         assert_eq!(parsed.keyless.len(), 1);
     }
 }

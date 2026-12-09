@@ -1,6 +1,8 @@
 //! Extracts a few scalars per line and skips the rest, including huge
 //! `content` arrays, without building a value tree.
 
+use std::borrow::Cow;
+
 pub struct P<'a> {
     b: &'a [u8],
     i: usize,
@@ -40,7 +42,7 @@ impl<'a> P<'a> {
 
     /// Next `"key":` in the current object, positioned at its value. Returns
     /// None at the closing `}` (which it consumes).
-    pub fn obj_next(&mut self) -> Option<&'a str> {
+    pub fn obj_next(&mut self) -> Option<&'a [u8]> {
         self.ws();
         match self.peek() {
             b',' => {
@@ -72,6 +74,12 @@ impl<'a> P<'a> {
     }
 
     pub fn str_opt(&mut self) -> Option<String> {
+        self.str_ref().map(Cow::into_owned)
+    }
+
+    /// The next value if it is a string, borrowed from the input unless it
+    /// has escapes.
+    pub fn str_ref(&mut self) -> Option<Cow<'a, str>> {
         self.ws();
         if self.peek() == b'"' {
             self.string()
@@ -91,14 +99,17 @@ impl<'a> P<'a> {
             self.skip();
             return None;
         }
+        let negative = c == b'-';
+        if negative {
+            self.i += 1;
+        }
         let start = self.i;
-        if self.peek() == b'-' {
+        let mut n: Option<u64> = Some(0);
+        while let Some(d) = self.peek().checked_sub(b'0').filter(|d| *d < 10) {
+            n = n.and_then(|n| n.checked_mul(10)?.checked_add(d as u64));
             self.i += 1;
         }
-        while self.peek().is_ascii_digit() {
-            self.i += 1;
-        }
-        let end = self.i;
+        let digits = self.i > start;
         if self.peek() == b'.' {
             self.i += 1;
             while self.peek().is_ascii_digit() {
@@ -114,69 +125,19 @@ impl<'a> P<'a> {
                 self.i += 1;
             }
         }
-        std::str::from_utf8(&self.b[start..end])
-            .ok()?
-            .parse::<u64>()
-            .ok()
+        n.filter(|_| digits && !negative)
     }
 
-    fn string(&mut self) -> Option<String> {
-        if self.peek() != b'"' {
-            return None;
+    fn string(&mut self) -> Option<Cow<'a, str>> {
+        let raw = self.raw_str()?;
+        if memchr::memchr(b'\\', raw).is_none() {
+            return std::str::from_utf8(raw).ok().map(Cow::Borrowed);
         }
-        self.i += 1;
-        let mut out: Vec<u8> = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            match c {
-                b'"' => return String::from_utf8(out).ok(),
-                b'\\' => {
-                    let e = *self.b.get(self.i)?;
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push(b'"'),
-                        b'\\' => out.push(b'\\'),
-                        b'/' => out.push(b'/'),
-                        b'b' => out.push(0x08),
-                        b'f' => out.push(0x0C),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'u' => {
-                            let hx = self.b.get(self.i..self.i + 4)?;
-                            self.i += 4;
-                            let code =
-                                u32::from_str_radix(std::str::from_utf8(hx).ok()?, 16).ok()?;
-                            let cp = if (0xD800..=0xDBFF).contains(&code)
-                                && self.b.get(self.i) == Some(&b'\\')
-                                && self.b.get(self.i + 1) == Some(&b'u')
-                            {
-                                let hx2 = self.b.get(self.i + 2..self.i + 6)?;
-                                let lo =
-                                    u32::from_str_radix(std::str::from_utf8(hx2).ok()?, 16).ok()?;
-                                self.i += 6;
-                                0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00)
-                            } else {
-                                code
-                            };
-                            if let Some(ch) = char::from_u32(cp) {
-                                let mut buf = [0u8; 4];
-                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                _ => out.push(c),
-            }
-        }
-        None
+        unescape(raw).map(Cow::Owned)
     }
 
-    /// Escapes left in: keys are only compared against plain ASCII names, so
-    /// they skip the unescape and copy that values pay.
-    fn raw_str(&mut self) -> Option<&'a str> {
+    /// A string's bytes between its quotes, still escaped.
+    fn raw_str(&mut self) -> Option<&'a [u8]> {
         if self.peek() != b'"' {
             return None;
         }
@@ -186,25 +147,44 @@ impl<'a> P<'a> {
             .i
             .checked_sub(1)
             .filter(|&e| e >= start && self.b[e] == b'"')?;
-        std::str::from_utf8(&self.b[start..end]).ok()
+        Some(&self.b[start..end])
     }
 
     fn skip_string_raw(&mut self) {
         if self.peek() != b'"' {
             return;
         }
-        self.i += 1;
-        // String bodies are most of a line's bytes; jump between quotes and
-        // backslashes instead of stepping through them.
-        while let Some(off) = memchr::memchr2(b'"', b'\\', &self.b[self.i.min(self.b.len())..]) {
-            let c = self.b[self.i + off];
-            self.i += off + 1;
-            if c == b'"' {
+        let b = self.b;
+        let mut i = self.i + 1;
+        // Most strings are keys and ids under 48 bytes: eight bytes at a time,
+        // stopping at the first `"` or `\`.
+        let short = self.i + 48;
+        while let Some(word) = b.get(i..i + 8).filter(|_| i < short) {
+            let w = u64::from_le_bytes(word.try_into().unwrap());
+            let hits = zero_bytes(w ^ QUOTES) | zero_bytes(w ^ BACKSLASHES);
+            if hits == 0 {
+                i += 8;
+                continue;
+            }
+            let at = i + (hits.trailing_zeros() / 8) as usize;
+            if b[at] == b'"' {
+                self.i = at + 1;
                 return;
             }
-            self.i += 1; // the escaped byte
+            i = at + 2;
         }
-        self.i = self.b.len();
+        // Long strings are full of `\n` escapes, so jump between quotes; one
+        // after an odd run of backslashes is escaped.
+        while let Some(off) = memchr::memchr(b'"', &b[i.min(b.len())..]) {
+            let quote = i + off;
+            i = quote + 1;
+            let run = b[..quote].iter().rev().take_while(|&&c| c == b'\\').count();
+            if run % 2 == 0 {
+                self.i = i;
+                return;
+            }
+        }
+        self.i = b.len();
     }
 
     pub fn skip(&mut self) {
@@ -273,8 +253,50 @@ impl<'a> P<'a> {
     }
 }
 
-pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    memchr::memmem::find(hay, needle).is_some()
+/// The text of a JSON string body that contains escapes.
+fn unescape(b: &[u8]) -> Option<String> {
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c != b'\\' {
+            out.push(c);
+            continue;
+        }
+        let e = *b.get(i)?;
+        i += 1;
+        match e {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let hex = |at: usize| -> Option<u32> {
+                    u32::from_str_radix(std::str::from_utf8(b.get(at..at + 4)?).ok()?, 16).ok()
+                };
+                let code = hex(i)?;
+                i += 4;
+                let cp = if (0xD800..=0xDBFF).contains(&code) && b.get(i..i + 2) == Some(b"\\u") {
+                    let lo = hex(i + 2)?;
+                    i += 6;
+                    0x10000 + ((code - 0xD800) << 10) + lo.wrapping_sub(0xDC00)
+                } else {
+                    code
+                };
+                if let Some(ch) = char::from_u32(cp) {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn escape(s: &str) -> String {
@@ -293,6 +315,15 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+const QUOTES: u64 = u64::from_ne_bytes([b'"'; 8]);
+const BACKSLASHES: u64 = u64::from_ne_bytes([b'\\'; 8]);
+
+/// The high bit of each zero byte of `v`, exactly (no false positives).
+fn zero_bytes(v: u64) -> u64 {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((v & LOW7) + LOW7) | v | LOW7)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,13 +340,13 @@ mod tests {
         let mut output = None;
         while let Some(k) = p.obj_next() {
             match k {
-                "model" => model = p.str_opt(),
-                "usage" => {
+                b"model" => model = p.str_opt(),
+                b"usage" => {
                     assert!(p.enter_obj());
                     while let Some(kk) = p.obj_next() {
                         match kk {
-                            "input_tokens" => input = p.u64(),
-                            "output_tokens" => output = p.u64(),
+                            b"input_tokens" => input = p.u64(),
+                            b"output_tokens" => output = p.u64(),
                             _ => p.skip(),
                         }
                     }
@@ -326,5 +357,68 @@ mod tests {
         assert_eq!(model.as_deref(), Some("m"));
         // Quoted integers count; a float-shaped value keeps its integer part.
         assert_eq!((input, output), (Some(123), Some(4)));
+    }
+
+    #[test]
+    fn strings_end_where_a_byte_by_byte_scan_ends() {
+        // The word-at-a-time and quote-jumping paths switch at fixed lengths;
+        // a slip at either seam ends a string early or late.
+        let naive = |b: &[u8]| {
+            let mut i = 1;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => return i + 1,
+                    b'\\' => i += 2,
+                    _ => i += 1,
+                }
+            }
+            b.len()
+        };
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let mut b = vec![b'"'];
+            for _ in 0..next() % 140 {
+                b.extend_from_slice(match next() % 8 {
+                    0 => b"\\\"",
+                    1 => b"\\\\",
+                    2 => b"\\n",
+                    _ => b"x",
+                });
+            }
+            // Bytes after the string, sometimes none, so it can run off the
+            // end or close on the last byte.
+            for _ in 0..next() % 12 {
+                b.push(*b"\"\\x".get(next() as usize % 3).unwrap());
+            }
+            let mut p = P::new(&b);
+            p.skip_string_raw();
+            assert_eq!(p.i, naive(&b), "{}", String::from_utf8_lossy(&b));
+        }
+    }
+
+    #[test]
+    fn integers_parse_like_std() {
+        for v in [
+            "0",
+            "7",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-3",
+            "-",
+            "12.9",
+            "4e3",
+        ] {
+            assert_eq!(
+                P::new(v.as_bytes()).u64(),
+                v.split(['.', 'e']).next().unwrap().parse().ok(),
+                "{v}"
+            );
+        }
     }
 }

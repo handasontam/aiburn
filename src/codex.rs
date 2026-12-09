@@ -1,15 +1,17 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use memchr::memmem::Finder;
 use rayon::prelude::*;
 
 use crate::agg::{Query, Report};
-use crate::json::{contains, P};
+use crate::json::P;
 use crate::model::{Agent, ServiceTier, Tokens, UsageRow};
 use crate::pricing::tiered_model;
 use crate::time::parse_ts;
-use crate::util::{basename, file_stem, find_files, for_each_line, home};
+use crate::util::{basename, file_stem, find_files, home, lines, map_file};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct RawUsage {
@@ -39,9 +41,9 @@ fn parse_raw(p: &mut P) -> Option<RawUsage> {
     let mut u = RawUsage::default();
     while let Some(k) = p.obj_next() {
         match k {
-            "input_tokens" => u.input = p.u64().unwrap_or(0),
-            "cached_input_tokens" => u.cached = p.u64().unwrap_or(0),
-            "output_tokens" => u.output = p.u64().unwrap_or(0),
+            b"input_tokens" => u.input = p.u64().unwrap_or(0),
+            b"cached_input_tokens" => u.cached = p.u64().unwrap_or(0),
+            b"output_tokens" => u.output = p.u64().unwrap_or(0),
             _ => p.skip(),
         }
     }
@@ -54,8 +56,8 @@ fn parse_info(p: &mut P, e: &mut Extract) {
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "total_token_usage" => e.total = parse_raw(p),
-            "last_token_usage" => e.last = parse_raw(p),
+            b"total_token_usage" => e.total = parse_raw(p),
+            b"last_token_usage" => e.last = parse_raw(p),
             _ => p.skip(),
         }
     }
@@ -67,7 +69,7 @@ fn parse_thread_settings(p: &mut P, e: &mut Extract) {
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "service_tier" => e.service_tier = p.str_opt(),
+            b"service_tier" => e.service_tier = p.str_opt(),
             _ => p.skip(),
         }
     }
@@ -79,13 +81,13 @@ fn parse_payload(p: &mut P, e: &mut Extract) {
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "id" => e.session_id = p.str_opt(),
-            "type" => e.payload_type = p.str_opt(),
-            "model" => e.model = p.str_opt(),
-            "cwd" => e.cwd = p.str_opt(),
-            "forked_from_id" => e.has_fork_parent = p.str_opt().is_some(),
-            "thread_settings" => parse_thread_settings(p, e),
-            "info" => parse_info(p, e),
+            b"id" => e.session_id = p.str_opt(),
+            b"type" => e.payload_type = p.str_opt(),
+            b"model" => e.model = p.str_opt(),
+            b"cwd" => e.cwd = p.str_opt(),
+            b"forked_from_id" => e.has_fork_parent = p.str_opt().is_some(),
+            b"thread_settings" => parse_thread_settings(p, e),
+            b"info" => parse_info(p, e),
             _ => p.skip(),
         }
     }
@@ -130,9 +132,9 @@ fn parse_line(bytes: &[u8]) -> Option<Extract> {
     }
     while let Some(k) = p.obj_next() {
         match k {
-            "type" => e.typ = p.str_opt(),
-            "timestamp" => e.timestamp = p.str_opt(),
-            "payload" => parse_payload(&mut p, &mut e),
+            b"type" => e.typ = p.str_opt(),
+            b"timestamp" => e.timestamp = p.str_opt(),
+            b"payload" => parse_payload(&mut p, &mut e),
             _ => p.skip(),
         }
     }
@@ -211,14 +213,25 @@ const REPLAY_BURST_GAP_MS: i64 = 1_000;
 /// Message bodies and compaction summaries make up most of a rollout; their
 /// `type` sits in the first bytes, so they skip the full-line scan.
 fn wanted_line(line: &[u8]) -> bool {
+    // Built once: `memmem::find` would set up a searcher per call.
+    static SKIP: LazyLock<[Finder; 2]> = LazyLock::new(|| {
+        [
+            b"\"type\":\"response_item\"".as_slice(),
+            b"\"type\":\"compacted\"",
+        ]
+        .map(Finder::new)
+    });
+    static WANT: LazyLock<[Finder; 4]> = LazyLock::new(|| {
+        [
+            b"\"token_count\"".as_slice(),
+            b"\"turn_context\"",
+            b"\"thread_settings_applied\"",
+            b"\"session_meta\"",
+        ]
+        .map(Finder::new)
+    });
     let head = &line[..line.len().min(96)];
-    if contains(head, b"\"type\":\"response_item\"") || contains(head, b"\"type\":\"compacted\"") {
-        return false;
-    }
-    contains(line, b"\"token_count\"")
-        || contains(line, b"\"turn_context\"")
-        || contains(line, b"\"thread_settings_applied\"")
-        || contains(line, b"\"session_meta\"")
+    !SKIP.iter().any(|f| f.find(head).is_some()) && WANT.iter().any(|f| f.find(line).is_some())
 }
 
 fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: ServiceTier) -> Report {
@@ -231,11 +244,15 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
     let mut prev_total: Option<RawUsage> = None;
     let mut report = Report::default();
 
-    let read = for_each_line(path, |line| {
+    let Ok(data) = map_file(path) else {
+        report.footer.unreadable_files += 1;
+        return report;
+    };
+    for line in lines(&data) {
         if !wanted_line(line) {
-            return;
+            continue;
         }
-        let Some(e) = parse_line(line) else { return };
+        let Some(e) = parse_line(line) else { continue };
 
         if e.typ.as_deref() == Some("session_meta") {
             if (!seen_meta && e.has_fork_parent) || (seen_meta && e.session_id != own_session_id) {
@@ -247,7 +264,7 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
                 own_session_id = e.session_id;
             }
             seen_meta = true;
-            return;
+            continue;
         }
         if e.typ.as_deref() == Some("turn_context") {
             if let Some(m) = e.model {
@@ -256,7 +273,7 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
             if let Some(cw) = e.cwd {
                 project = basename(&cw);
             }
-            return;
+            continue;
         }
         if e.typ.as_deref() == Some("event_msg")
             && e.payload_type.as_deref() == Some("thread_settings_applied")
@@ -264,15 +281,15 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
             if let Some(tier) = e.service_tier {
                 service_tier = ServiceTier::from_name(&tier);
             }
-            return;
+            continue;
         }
         if e.typ.as_deref() != Some("event_msg") || e.payload_type.as_deref() != Some("token_count")
         {
-            return;
+            continue;
         }
-        let Some(ts) = e.timestamp else { return };
+        let Some(ts) = e.timestamp else { continue };
         let Some((ts_ms, date)) = parse_ts(&ts) else {
-            return;
+            continue;
         };
 
         if let Some(prev) = replay_burst_last_ms {
@@ -283,14 +300,14 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
                 if let Some(total) = e.total {
                     prev_total = Some(total);
                 }
-                return;
+                continue;
             }
         }
 
         let last = event_usage(e.total, e.last, &mut prev_total);
         let cached = last.cached.min(last.input);
         if last.input == 0 && last.output == 0 {
-            return;
+            continue;
         }
 
         let tokens = Tokens {
@@ -316,9 +333,6 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
                 tokens,
             },
         );
-    });
-    if read.is_err() {
-        report.footer.unreadable_files += 1;
     }
 
     report
