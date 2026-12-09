@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::agg::{Query, Report};
-use crate::json::{contains, P};
+use crate::json::P;
 use crate::model::{Agent, ServiceTier, Tokens, UsageRow};
 use crate::pricing::tiered_model;
 use crate::time::parse_ts;
-use crate::util::{basename, file_stem, find_files, for_each_line, home};
+use crate::util::{basename, file_stem, find_files, for_each_line_containing, home};
 
 #[derive(Default)]
 struct Extract {
@@ -153,10 +153,7 @@ fn parse_file(path: &Path) -> Parsed {
         unreadable: false,
     };
 
-    let read = for_each_line(path, |line| {
-        if !contains(line, b"\"input_tokens\"") {
-            return;
-        }
+    let read = for_each_line_containing(path, b"\"input_tokens\"", |line| {
         let Some(e) = parse_line(line) else { return };
         if e.typ.as_deref() != Some("assistant") || !e.has_usage {
             return;

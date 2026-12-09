@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use crate::model::Agent;
@@ -43,6 +43,72 @@ pub fn for_each_line<F: FnMut(&[u8])>(path: &Path, mut f: F) -> std::io::Result<
             return Ok(());
         }
         f(&buf);
+    }
+}
+
+/// Bytes per read in `for_each_line_containing`; the first read is twice this.
+const READ_CHUNK: usize = 1 << 20;
+
+/// `for_each_line`, but only for lines containing `needle`. A SIMD search runs
+/// over raw chunks, so the bytes of other lines are never split or copied.
+/// Memory stays bounded to one chunk plus the longest line.
+pub fn for_each_line_containing<F: FnMut(&[u8])>(
+    path: &Path,
+    needle: &[u8],
+    mut f: F,
+) -> std::io::Result<()> {
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; 2 * READ_CHUNK];
+    let mut filled = 0;
+    // `start` is where the unconsumed line begins and `scan` where searching
+    // resumes. `in_line`: buf[start..] is a line holding the needle whose end
+    // has not been read yet.
+    let (mut start, mut scan, mut in_line) = (0, 0, false);
+    loop {
+        buf.copy_within(start..filled, 0);
+        (filled, scan, start) = (filled - start, scan - start, 0);
+        if buf.len() - filled < READ_CHUNK {
+            buf.resize(buf.len() * 2, 0);
+        }
+        let n = match file.read(&mut buf[filled..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => r?,
+        };
+        filled += n;
+        let eof = n == 0;
+        let data = &buf[..filled];
+        loop {
+            if !in_line {
+                let Some(off) = finder.find(&data[scan..]) else {
+                    // Keep only the unfinished last line, and re-search just
+                    // enough of it to catch a needle split across chunks.
+                    start = memchr::memrchr(b'\n', &data[start..]).map_or(start, |i| start + i + 1);
+                    scan = filled.saturating_sub(needle.len() - 1).max(start);
+                    break;
+                };
+                let hit = scan + off;
+                start = memchr::memrchr(b'\n', &data[start..hit]).map_or(start, |i| start + i + 1);
+                (scan, in_line) = (hit, true);
+            }
+            match memchr::memchr(b'\n', &data[scan..]) {
+                Some(i) => {
+                    let end = scan + i + 1;
+                    f(&data[start..end]);
+                    (start, scan, in_line) = (end, end, false);
+                }
+                None => {
+                    if eof {
+                        f(&data[start..]);
+                    }
+                    scan = filled;
+                    break;
+                }
+            }
+        }
+        if eof {
+            return Ok(());
+        }
     }
 }
 
@@ -207,6 +273,58 @@ pub fn render_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_scan_matches_naive_split_across_chunk_boundaries() {
+        // Several MB of random lines, one needle split by the first read's
+        // end, a line longer than the buffer so it must grow, and a last line
+        // without a newline. A lost, cut or doubled line changes totals.
+        let needle = b"\"input_tokens\"";
+        let mut seed = 7u64;
+        let mut rand = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut content = Vec::new();
+        let split_at = 2 * READ_CHUNK - 5;
+        for i in 0..6_000 {
+            if content.len() + 1_600 > split_at && content.len() < split_at {
+                content.resize(split_at, b'a');
+                content.extend_from_slice(needle);
+                content.push(b'\n');
+            }
+            let len = if i == 3_000 {
+                2_500_000
+            } else {
+                rand(1_500) as usize
+            };
+            let mut line: Vec<u8> = (0..len).map(|_| b'a' + rand(26) as u8).collect();
+            if i == 3_000 || rand(3) == 0 {
+                let at = if i == 3_000 {
+                    len - 10
+                } else {
+                    rand(len as u64 + 1) as usize
+                };
+                line.splice(at..at, needle.iter().copied());
+            }
+            content.extend_from_slice(&line);
+            content.push(b'\n');
+        }
+        content.extend_from_slice(b"tail ");
+        content.extend_from_slice(needle);
+
+        let path = std::env::temp_dir().join("aiburn-test-line-scan.jsonl");
+        std::fs::write(&path, &content).unwrap();
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        for_each_line_containing(&path, needle, |l| got.push(l.to_vec())).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let want: Vec<&[u8]> = content
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|l| memchr::memmem::find(l, needle).is_some())
+            .collect();
+        assert!(want.len() > 1_000);
+        assert!(got == want, "{} lines, want {}", got.len(), want.len());
+    }
 
     #[test]
     fn numbers_stay_about_four_characters() {

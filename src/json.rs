@@ -227,15 +227,17 @@ impl<'a> P<'a> {
             return;
         }
         self.i += 1;
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'\\' {
-                self.i += 1;
-            } else if c == b'"' {
-                break;
+        // String bodies are most of a line's bytes; jump between quotes and
+        // backslashes instead of stepping through them.
+        while let Some(off) = memchr::memchr2(b'"', b'\\', &self.b[self.i.min(self.b.len())..]) {
+            let c = self.b[self.i + off];
+            self.i += off + 1;
+            if c == b'"' {
+                return;
             }
+            self.i += 1; // the escaped byte
         }
+        self.i = self.b.len();
     }
 
     pub fn skip(&mut self) {
@@ -305,29 +307,7 @@ impl<'a> P<'a> {
 }
 
 pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    let n = needle.len();
-    if n == 0 {
-        return true;
-    }
-    if hay.len() < n {
-        return false;
-    }
-    let first = needle[0];
-    let last_start = hay.len() - n;
-    let mut i = 0;
-    while i <= last_start {
-        match hay[i..=last_start].iter().position(|&b| b == first) {
-            Some(off) => {
-                let j = i + off;
-                if &hay[j..j + n] == needle {
-                    return true;
-                }
-                i = j + 1;
-            }
-            None => break,
-        }
-    }
-    false
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 pub fn escape(s: &str) -> String {
@@ -379,13 +359,5 @@ mod tests {
         assert_eq!(model.as_deref(), Some("m"));
         // Quoted integers count; a float-shaped value keeps its integer part.
         assert_eq!((input, output), (Some(123), Some(4)));
-    }
-
-    #[test]
-    fn contains_handles_false_starts_and_edges() {
-        assert!(contains(b"aab", b"ab"));
-        assert!(contains(b"xyzab", b"ab"));
-        assert!(!contains(b"a", b"ab"));
-        assert!(!contains(b"abx", b"aby"));
     }
 }
