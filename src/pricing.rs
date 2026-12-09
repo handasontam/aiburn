@@ -153,8 +153,10 @@ static TABLE: &[(&str, Rate)] = &[
     ("gpt-6-sol-fast", openai_long(4.0, 20.0, 0.4)),
     ("gpt-6-luna", openai_long(0.1, 0.5, 0.01)),
     ("gpt-6-luna-fast", openai_long(0.2, 1.0, 0.02)),
-    ("gpt-5.6-sol", openai_long(4.0, 20.0, 0.4)),
-    ("gpt-5.6-sol-fast", openai_long(8.0, 40.0, 0.8)),
+    ("gpt-5.6-sol", openai_long(5.0, 30.0, 0.5)),
+    ("gpt-5.6-sol-fast", openai_long(10.0, 60.0, 1.0)),
+    ("gpt-5.6-sol-promo", openai_long(4.0, 20.0, 0.4)),
+    ("gpt-5.6-sol-promo-fast", openai_long(8.0, 40.0, 0.8)),
     ("gpt-5.6-terra", openai_long(2.0, 12.0, 0.2)),
     ("gpt-5.6-terra-fast", openai_long(4.0, 24.0, 0.4)),
     ("gpt-5.6-luna", openai_long(0.2, 1.2, 0.02)),
@@ -244,6 +246,12 @@ const AUTO_REVIEW_LUNA_AT_MS: i64 = days_from_civil(2026, 7, 30) * 86_400_000;
 /// Google retired Gemini 2.5 Pro: every request since is served and billed as
 /// Gemini 3.8 Flash.
 const GEMINI_2_5_PRO_RETIRED_AT_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_000;
+/// OpenAI billed GPT-5.6 Sol at $4/$20 instead of $5/$30 from 2026-08-22
+/// through 2026-11-30 (dates from models.dev's history; OpenAI's page no
+/// longer mentions it). Midnight Pacific is assumed, as OpenAI states for the
+/// Ultrafast promotion: PDT (UTC−7) in August, PST (UTC−8) in December.
+const SOL_PROMO_FROM_MS: i64 = days_from_civil(2026, 8, 22) * 86_400_000 + 7 * 3_600_000;
+const SOL_PROMO_UNTIL_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_000 + 8 * 3_600_000;
 /// Ultrafast promotion ends at midnight Pacific (PST, UTC−8) on 2027-03-01.
 const ULTRAFAST_LIST_AT_MS: i64 = days_from_civil(2027, 3, 1) * 86_400_000 + 8 * 3_600_000;
 
@@ -254,6 +262,9 @@ fn alias(model: &str, at_ms: i64) -> Option<&'static str> {
         "haiku" => Some("claude-haiku-4-5"),
         // Older logs omit the capability suffix; the bare name is the flagship.
         "gpt-6" => Some("gpt-6-astra"),
+        "gpt-5.6" | "gpt-5.6-sol" if (SOL_PROMO_FROM_MS..SOL_PROMO_UNTIL_MS).contains(&at_ms) => {
+            Some("gpt-5.6-sol-promo")
+        }
         "gpt-5.6" => Some("gpt-5.6-sol"),
         // Reports keep the raw name; the model behind it changed on this date.
         "codex-auto-review" if at_ms >= AUTO_REVIEW_LUNA_AT_MS => Some("gpt-5.6-luna"),
@@ -370,7 +381,7 @@ mod tests {
         };
         assert_eq!(usd("gpt-6-astra", &long, 0), 85.0);
         // Fast keeps its 2× over the tier.
-        assert_eq!(usd("gpt-5.6-sol-fast", &long, 0), 68.0);
+        assert_eq!(usd("gpt-5.6-sol-fast", &long, 0), 100.0);
         // Cached input counts toward the context that selects the tier.
         let cached = Tokens {
             input: 250_000,
@@ -454,6 +465,28 @@ mod tests {
     }
 
     #[test]
+    fn sol_promo_applies_only_between_its_dates() {
+        let t = short();
+        let (from, until) = (SOL_PROMO_FROM_MS, SOL_PROMO_UNTIL_MS);
+        for (name, list, promo) in [
+            ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-sol-promo"),
+            ("gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.6-sol-promo"),
+            (
+                "gpt-5.6-sol-fast",
+                "gpt-5.6-sol-fast",
+                "gpt-5.6-sol-promo-fast",
+            ),
+        ] {
+            let (list, promo) = (usd(list, &t, 0), usd(promo, &t, 0));
+            assert!(promo < list, "{name}");
+            assert_eq!(usd(name, &t, from - 1), list, "{name}");
+            assert_eq!(usd(name, &t, from), promo, "{name}");
+            assert_eq!(usd(name, &t, until - 1), promo, "{name}");
+            assert_eq!(usd(name, &t, until), list, "{name}");
+        }
+    }
+
+    #[test]
     fn auto_review_switches_to_luna_on_cutover() {
         let t = short();
         let at = AUTO_REVIEW_LUNA_AT_MS;
@@ -519,7 +552,8 @@ mod tests {
             ];
             match provider {
                 "anthropic" => pairs.push(("cache write", r.cache_write_5m, num(cache_write_5m))),
-                // OpenAI and Google bill no per-token cache writes.
+                // Codex logs carry no cache-write tokens, so OpenAI's write
+                // rate is never billed; Gemini bills cache storage, not writes.
                 "openai" | "google" => {}
                 _ => panic!("unexpected provider in: {line}"),
             }
