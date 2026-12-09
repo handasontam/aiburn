@@ -15,7 +15,7 @@ pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
@@ -72,6 +72,12 @@ impl Day {
 
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap()
+    }
+
+    /// Days since the Unix epoch.
+    pub fn number(&self) -> i64 {
+        let n = |r: std::ops::Range<usize>| self.as_str()[r].parse::<i64>().unwrap();
+        days_from_civil(n(0..4), n(5..7), n(8..10))
     }
 }
 

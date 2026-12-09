@@ -1,5 +1,6 @@
 mod agg;
 mod antigravity;
+mod chart;
 mod claude;
 mod codex;
 mod json;
@@ -400,7 +401,8 @@ fn run() -> i32 {
         return 0;
     }
 
-    let paint = Paint::new(out.is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let tty = out.is_terminal();
+    let paint = Paint::new(tty && std::env::var_os("NO_COLOR").is_none());
     let used: Vec<Agent> = Agent::ALL
         .into_iter()
         .filter(|a| report.groups.values().any(|g| g.agent == *a))
@@ -425,7 +427,18 @@ fn run() -> i32 {
             } else {
                 "Date"
             };
-            let _ = writeln!(out, "{}", render_period(&groups, label, o.exact, &paint));
+            let table = render_period(&groups, label, o.exact, &paint);
+            let _ = writeln!(out, "{table}");
+            // As wide as the table, so it reads as part of it.
+            let cols = util::term_cols()
+                .unwrap_or(80)
+                .min(util::display_width(&table));
+            if let Some(c) = (cmd == Command::Daily && tty)
+                .then(|| chart::daily(&groups, cols, &paint))
+                .flatten()
+            {
+                let _ = writeln!(out, "\n{c}");
+            }
         }
     }
     let _ = writeln!(

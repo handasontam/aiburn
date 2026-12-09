@@ -16,6 +16,17 @@ Date        Agent        Models         Input  Output  Cache    Cost
 Date        Agent        Models         Input  Output  Cache    Cost
 TOTAL                                    108K    319K  50.3M  $44.81
 
+$26.21 ┤██
+       │██
+       │██ ▅▅
+       │██ ██
+       │██ ██
+       │██ ██
+       │██ ██
+       │██ ██
+       └──────
+        Nov 20
+
 Claude Code       $43.68   47.0M tokens
 Codex              $0.39   566K tokens
 Antigravity        $0.74   3.15M tokens

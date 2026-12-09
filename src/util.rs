@@ -168,16 +168,49 @@ impl Paint {
         self.wrap("2", s)
     }
     pub fn agent(&self, agent: Agent, s: &str) -> String {
-        let code = match agent {
-            Agent::Claude => "36",
-            Agent::Codex => "32",
-            Agent::Antigravity => "35",
-        };
-        self.wrap(code, s)
+        self.wrap(&Self::fg(agent).to_string(), s)
+    }
+    /// `s` in `agent`'s colour on `bg`'s colour.
+    pub fn agent_on(&self, agent: Agent, bg: Agent, s: &str) -> String {
+        self.wrap(&format!("{};{}", Self::fg(agent), Self::fg(bg) + 10), s)
+    }
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+    fn fg(agent: Agent) -> u8 {
+        match agent {
+            Agent::Claude => 36,
+            Agent::Codex => 32,
+            Agent::Antigravity => 35,
+        }
     }
     pub fn yellow(&self, s: &str) -> String {
         self.wrap("33", s)
     }
+}
+
+/// Width of the terminal on stdout, if it is one and reports a width.
+pub fn term_cols() -> Option<usize> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ as _, &mut ws) } == 0;
+    (ok && ws.ws_col > 0).then_some(ws.ws_col as usize)
+}
+
+/// Columns the widest line of `s` takes on screen, ignoring colour codes.
+pub fn display_width(s: &str) -> usize {
+    s.lines()
+        .map(|l| {
+            let mut in_code = false;
+            l.chars()
+                .filter(|&c| {
+                    let shown = !in_code && c != '\x1b';
+                    in_code = (in_code || c == '\x1b') && c != 'm';
+                    shown
+                })
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 pub fn render_table(
