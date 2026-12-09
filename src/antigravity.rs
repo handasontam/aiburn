@@ -154,11 +154,67 @@ fn push_calls(
     Ok(())
 }
 
+/// What a logged model name says.
+enum Name {
+    /// A model name as reported, e.g. `gemini-4-neon`.
+    Real(String),
+    /// `model_placeholder_m<N>`: stands for model id 1000 + N.
+    Placeholder(u64),
+}
+
 /// `Gemini 4 Neon (XHigh)` and `gemini-4-neon` are one model; the effort level
-/// does not change its price.
-fn model_slug(name: &str) -> String {
-    let base = name.split(" (").next().unwrap_or(name).trim();
-    base.to_ascii_lowercase().replace(' ', "-")
+/// does not change its price. Exceptions are ccusage's, matched before spaces
+/// become dashes because `Gemini 3 Flash` is 3.6 Flash but `gemini-3-flash`
+/// is 3 Flash.
+fn read_name(raw: &str) -> Name {
+    let lower = raw.to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or("").trim();
+    if let Some(n) = base
+        .strip_prefix("model_placeholder_m")
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        return Name::Placeholder(1000 + n);
+    }
+    let known = match base {
+        "gemini 3 flash" => "gemini-3.6-flash",
+        // Without these the prefix rule would bill 3 Flash, a third the rate.
+        "gemini-3-flash-agent"
+        | "gemini-3-flash-agent-a"
+        | "gemini-3-flash-agent-b"
+        | "gemini-3-flash-a"
+        | "gemini-3-flash-b" => "gemini-3.5-flash",
+        "gemini-pro-default" | "gemini-pro-agent" => "gemini-3.1-pro",
+        "model_openai_gpt_oss_120b_medium" => "gpt-oss-120b",
+        _ => return Name::Real(base.replace(' ', "-")),
+    };
+    Name::Real(known.to_string())
+}
+
+/// Models a conversation may bill without ever naming, by id, from ccusage's
+/// reverse-engineered map.
+fn known_model(id: u64) -> Option<&'static str> {
+    Some(match id {
+        246 => "gemini-2.5-pro",
+        312 | 313 | 329 => "gemini-2.5-flash",
+        330 => "gemini-2.5-flash-lite",
+        281 | 282 => "claude-sonnet-4",
+        290 | 291 => "claude-opus-4",
+        333 | 334 => "claude-sonnet-4-5",
+        340 | 341 => "claude-haiku-4-5",
+        342 => "gpt-oss-120b",
+        1016 | 1036 | 1037 => "gemini-3.1-pro",
+        1018 | 1047 | 1084 => "gemini-3-flash",
+        1020 | 1132 | 1133 | 1187 => "gemini-3.5-flash",
+        1026 => "claude-opus-4-6",
+        1035 => "claude-sonnet-4-6",
+        1050 => "gemini-3.1-flash-lite",
+        1071..=1073 => "gemini-3.6-flash",
+        1298..=1300 => "gemini-3.7-flash",
+        1318..=1320 => "gemini-3.8-flash",
+        1402 => "claude-opus-5-5",
+        1417..=1419 => "gemini-4-argon",
+        _ => return None,
+    })
 }
 
 fn read_db(path: &Path) -> Result<Vec<(Option<String>, UsageRow)>, Unreadable> {
@@ -193,8 +249,19 @@ fn read_db(path: &Path) -> Result<Vec<(Option<String>, UsageRow)>, Unreadable> {
         let Some(chat) = Msg::decode(&b)?.msg(1)? else {
             continue;
         };
-        if let Some(name) = chat.text(19).or(chat.text(21)) {
-            models.insert(chat.uint(3), model_slug(name));
+        if let Some(raw) = chat.text(19).or(chat.text(21)) {
+            let id = chat.uint(3);
+            match read_name(raw) {
+                Name::Real(name) => {
+                    models.insert(id, name);
+                }
+                // A real name for the same id wins, whichever row comes first.
+                Name::Placeholder(p) => {
+                    if let Some(name) = known_model(p) {
+                        models.entry(id).or_insert_with(|| name.to_string());
+                    }
+                }
+            }
         }
         let at_ms = match chat.msg(9)? {
             Some(info) => timestamp_ms(info.msg(4)?),
@@ -214,10 +281,13 @@ fn read_db(path: &Path) -> Result<Vec<(Option<String>, UsageRow)>, Unreadable> {
         .filter(|c| c.tokens.total() > 0)
         .filter_map(|c| {
             let at_ms = c.at_ms.or(started)?;
-            let model = models
-                .get(&c.model_id)
-                .cloned()
-                .unwrap_or_else(|| format!("antigravity-model-{}", c.model_id));
+            let model = match models.get(&c.model_id) {
+                Some(name) => name.clone(),
+                None => known_model(c.model_id).map_or_else(
+                    || format!("antigravity-model-{}", c.model_id),
+                    str::to_string,
+                ),
+            };
             let row = UsageRow {
                 agent: Agent::Antigravity,
                 at_ms,
@@ -282,6 +352,99 @@ fn fold(files: &[PathBuf], q: &Query) -> Report {
 mod tests {
     use super::*;
     use crate::agg::Command;
+    use crate::pricing::cost_for;
+
+    fn price(name: &str) -> Option<f64> {
+        let t = Tokens {
+            input: 1_000_000,
+            output: 1_000_000,
+            ..Default::default()
+        };
+        cost_for(name, &t, 0)
+    }
+
+    fn name_of(raw: &str) -> String {
+        match read_name(raw) {
+            Name::Real(name) => name,
+            Name::Placeholder(id) => known_model(id).expect(raw).to_string(),
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_a_model_bills_its_rate() {
+        // (id, placeholder, display name, priced as); ids and placeholders
+        // from ccusage's map.
+        let cases = [
+            (
+                1318,
+                Some("model_placeholder_m318"),
+                "Gemini 3.8 Flash (High)",
+                "gemini-3.8-flash",
+            ),
+            (
+                1073,
+                Some("model_placeholder_m73"),
+                "Gemini 3.6 Flash (Low)",
+                "gemini-3.6-flash",
+            ),
+            (
+                1417,
+                Some("model_placeholder_m417"),
+                "Gemini 4 Argon",
+                "gemini-4-argon",
+            ),
+            (
+                1050,
+                Some("model_placeholder_m50"),
+                "Gemini 3.1 Flash Lite",
+                "gemini-3.1-flash-lite",
+            ),
+            (
+                1036,
+                Some("model_placeholder_m36"),
+                "Gemini 3.1 Pro (High)",
+                "gemini-3.1-pro-preview",
+            ),
+            (
+                1402,
+                Some("model_placeholder_m402"),
+                "Claude Opus 5.5",
+                "claude-opus-5-5",
+            ),
+            (
+                333,
+                None,
+                "Claude Sonnet 4.5 (Thinking)",
+                "claude-sonnet-4-5",
+            ),
+        ];
+        for (id, placeholder, display, priced_as) in cases {
+            let want = price(priced_as);
+            assert!(want.is_some(), "{priced_as}");
+            assert_eq!(price(known_model(id).unwrap()), want, "{id}");
+            for raw in placeholder.into_iter().chain([display]) {
+                assert_eq!(price(&name_of(raw)), want, "{raw}");
+            }
+        }
+        for (raw, priced_as) in [
+            ("Gemini 3 Flash", "gemini-3.6-flash"),
+            ("gemini-3-flash", "gemini-3-flash-preview"),
+            ("gemini-3-flash-agent-b", "gemini-3.5-flash"),
+            ("gemini-pro-agent", "gemini-3.1-pro-preview"),
+            ("Gemini 3 Pro (High)", "gemini-3-pro-preview"),
+        ] {
+            assert_eq!(price(&name_of(raw)), price(priced_as), "{raw}");
+        }
+        // A typo in the id map would surface as an unpriced row.
+        for id in 0..2000 {
+            if let Some(name) = known_model(id) {
+                assert!(
+                    price(name).is_some() || name == "gpt-oss-120b",
+                    "{id} {name}"
+                );
+            }
+        }
+    }
 
     fn varint_bytes(mut v: u64) -> Vec<u8> {
         let mut out = Vec::new();
@@ -323,7 +486,8 @@ mod tests {
     fn each_call_counts_once_with_its_named_model() {
         // A step logs its call plus a mirrored retry, and gen_metadata logs it
         // again: one call. A call only gen_metadata has is still counted, at
-        // the conversation's start. The model is named only by gen_metadata.
+        // the conversation's start. The model is named only by gen_metadata,
+        // and a placeholder logged later for the same id does not rename it.
         let path = std::env::temp_dir().join("aiburn-test-antigravity.db");
         let _ = std::fs::remove_file(&path);
         let db = Connection::open(&path).unwrap();
@@ -357,6 +521,10 @@ mod tests {
         insert(
             "INSERT INTO gen_metadata VALUES (1, ?1)",
             generation("r2", "Gemini 4 Neon (XHigh)"),
+        );
+        insert(
+            "INSERT INTO gen_metadata VALUES (2, ?1)",
+            generation("r1", "model_placeholder_m417"),
         );
         insert(
             "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",

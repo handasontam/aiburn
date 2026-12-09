@@ -95,6 +95,8 @@ const fn google_long(input: f64, output: f64, cache_read: f64) -> Rate {
 /// Premium tiers are tabulated as `-fast` / `-ultrafast` sibling keys rather
 /// than derived because the premium is not one multiple (1.75× for o3, 2.5×
 /// for GPT-5.5). An `-ultrafast-promo` key wins before `ULTRAFAST_LIST_AT_MS`.
+/// Gemini keys leave out `-preview` so the prefix rule covers preview ids and
+/// Antigravity's effort and `-thinking` suffixes alike.
 static TABLE: &[(&str, Rate)] = &[
     ("claude-opus-5-5", anthropic_cached(4.0, 20.0, 0.2)),
     ("claude-opus-5-5-fast", anthropic_cached(8.0, 40.0, 0.4)),
@@ -201,9 +203,11 @@ static TABLE: &[(&str, Rate)] = &[
     ("gemini-3.6-flash", google(0.75, 3.75, 0.075)),
     ("gemini-3.5-flash", google(1.5, 9.0, 0.15)),
     ("gemini-3.5-flash-lite", google(0.3, 2.5, 0.03)),
-    ("gemini-3.1-pro-preview", google_long(2.0, 12.0, 0.2)),
+    ("gemini-3.1-pro", google_long(2.0, 12.0, 0.2)),
     ("gemini-3.1-flash-lite", google(0.25, 1.5, 0.025)),
-    ("gemini-3-flash-preview", google(0.5, 3.0, 0.05)),
+    // models.dev dropped it, so the drift check can't; rate from its Vertex listing.
+    ("gemini-3-pro", google_long(2.0, 12.0, 0.2)),
+    ("gemini-3-flash", google(0.5, 3.0, 0.05)),
     ("gemini-2.5-pro", google_long(1.25, 10.0, 0.125)),
     ("gemini-2.5-flash", google(0.3, 2.5, 0.03)),
     ("gemini-2.5-flash-lite", google(0.1, 0.4, 0.01)),
@@ -259,8 +263,18 @@ fn alias(model: &str, at_ms: i64) -> Option<&'static str> {
     }
 }
 
+/// Logs spell versions with dots or dashes (`claude-sonnet-4.5` and
+/// `claude-sonnet-4-5`, `gpt-5.6` and `gpt-5-6`); keys match either.
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    let dash = |c: &u8| if *c == b'.' { b'-' } else { *c };
+    a.len() == b.len() && a.iter().map(dash).eq(b.iter().map(dash))
+}
+
 fn find(key: &str) -> Option<(&'static str, &'static Rate)> {
-    TABLE.iter().find(|(k, _)| *k == key).map(|(k, r)| (*k, r))
+    TABLE
+        .iter()
+        .find(|(k, _)| same_name(k.as_bytes(), key.as_bytes()))
+        .map(|(k, r)| (*k, r))
 }
 
 /// Aliases first, so a dated rule can redirect a model that has its own row.
@@ -271,7 +285,9 @@ fn lookup(key: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
     }
     TABLE
         .iter()
-        .filter(|(k, _)| key.starts_with(*k))
+        .filter(|(k, _)| {
+            key.len() >= k.len() && same_name(k.as_bytes(), &key.as_bytes()[..k.len()])
+        })
         .max_by_key(|(k, _)| k.len())
         .map(|(k, r)| (*k, r))
 }
@@ -386,6 +402,24 @@ mod tests {
             usd("claude-opus-5-5-20261001", &t, 0),
             usd("claude-opus-5-5", &t, 0)
         );
+    }
+
+    #[test]
+    fn dots_and_dashes_name_the_same_model() {
+        let t = short();
+        let sonnet = usd("claude-sonnet-4-5", &t, 0);
+        assert_eq!(usd("claude-sonnet-4.5", &t, 0), sonnet);
+        assert_eq!(usd("claude-sonnet-4.5-thinking", &t, 0), sonnet);
+        assert_eq!(usd("gpt-5-4-mini", &t, 0), usd("gpt-5.4-mini", &t, 0));
+        // Antigravity's effort suffix on a preview model.
+        let pro = usd("gemini-3.1-pro-preview", &t, 0);
+        assert_eq!(usd("gemini-3-1-pro-high", &t, 0), pro);
+        // Spellings that collide would make one row shadow the other.
+        for (i, (a, _)) in TABLE.iter().enumerate() {
+            for (b, _) in &TABLE[i + 1..] {
+                assert!(!same_name(a.as_bytes(), b.as_bytes()), "{a} and {b}");
+            }
+        }
     }
 
     #[test]
