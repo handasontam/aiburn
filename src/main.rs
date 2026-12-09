@@ -2,7 +2,6 @@ mod agg;
 mod antigravity;
 mod claude;
 mod codex;
-mod gemini;
 mod json;
 mod model;
 mod pricing;
@@ -20,7 +19,7 @@ use model::Agent;
 use time::Day;
 use util::{commas, cost, human, render_table, Paint};
 
-const HELP: &str = "aiburn — fast Claude Code, Codex, Gemini CLI + Antigravity usage & cost
+const HELP: &str = "aiburn — fast Claude Code, Codex + Antigravity usage & cost
 
 Usage:
   aiburn [command] [options]
@@ -35,7 +34,6 @@ Options:
   --until <YYYY-MM-DD>   Only include usage on/before this date
   --claude               Only Claude Code (agent flags combine)
   --codex                Only Codex
-  --gemini               Only Gemini CLI
   --antigravity          Only Antigravity
   --all                  Show every session (session view; default: top 25)
   --exact                Full token counts instead of K/M/B/T
@@ -432,7 +430,6 @@ fn load(agent: Agent, q: &Query) -> Report {
     match agent {
         Agent::Claude => claude::load(q),
         Agent::Codex => codex::load(q),
-        Agent::Gemini => gemini::load(q),
         Agent::Antigravity => antigravity::load(q),
     }
 }

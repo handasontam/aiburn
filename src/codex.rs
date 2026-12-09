@@ -327,7 +327,7 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
 pub fn load(q: &Query) -> Report {
     let mut files: Vec<PathBuf> = codex_dirs()
         .iter()
-        .flat_map(|d| find_files(d, &["jsonl"]))
+        .flat_map(|d| find_files(d, "jsonl"))
         .collect();
     // A live session later archived appears twice.
     files.sort();

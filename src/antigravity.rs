@@ -254,7 +254,7 @@ fn conversation_dirs() -> Vec<PathBuf> {
 pub fn load(q: &Query) -> Report {
     let files: Vec<PathBuf> = conversation_dirs()
         .iter()
-        .flat_map(|d| find_files(d, &["db"]))
+        .flat_map(|d| find_files(d, "db"))
         .collect();
     fold(&files, q)
 }

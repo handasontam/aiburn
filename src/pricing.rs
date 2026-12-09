@@ -79,8 +79,8 @@ const fn openai_long(input: f64, output: f64, cache_read: f64) -> Rate {
     }
 }
 
-/// Gemini context caching bills storage over time, not per written token, and
-/// the logs carry no write counts, so only reads are priced.
+/// Gemini context caching bills storage over time, not per written token, so
+/// only reads are priced.
 const fn google(input: f64, output: f64, cache_read: f64) -> Rate {
     openai(input, output, cache_read)
 }
@@ -203,7 +203,6 @@ static TABLE: &[(&str, Rate)] = &[
     ("gemini-3.5-flash-lite", google(0.3, 2.5, 0.03)),
     ("gemini-3.1-pro-preview", google_long(2.0, 12.0, 0.2)),
     ("gemini-3.1-flash-lite", google(0.25, 1.5, 0.025)),
-    ("gemini-3-pro-preview", google_long(2.0, 12.0, 0.2)),
     ("gemini-3-flash-preview", google(0.5, 3.0, 0.05)),
     ("gemini-2.5-pro", google_long(1.25, 10.0, 0.125)),
     ("gemini-2.5-flash", google(0.3, 2.5, 0.03)),
@@ -486,8 +485,7 @@ mod tests {
             ];
             match provider {
                 "anthropic" => pairs.push(("cache write", r.cache_write_5m, num(cache_write_5m))),
-                // Codex and Gemini logs carry no cache-write tokens, so that
-                // rate is never billed.
+                // OpenAI and Google bill no per-token cache writes.
                 "openai" | "google" => {}
                 _ => panic!("unexpected provider in: {line}"),
             }

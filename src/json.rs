@@ -38,39 +38,6 @@ impl<'a> P<'a> {
         }
     }
 
-    /// If the next value is an array, consume `[` and return true; otherwise
-    /// skip the value and return false.
-    pub fn enter_arr(&mut self) -> bool {
-        self.ws();
-        if self.peek() == b'[' {
-            self.i += 1;
-            true
-        } else {
-            self.skip();
-            false
-        }
-    }
-
-    /// True when positioned at the next element of the current array, which
-    /// the caller must consume. False at the closing `]` (which it consumes)
-    /// or at anything that cannot start a value, so malformed input ends the
-    /// loop instead of spinning.
-    pub fn arr_next(&mut self) -> bool {
-        self.ws();
-        if self.peek() == b',' {
-            self.i += 1;
-            self.ws();
-        }
-        match self.peek() {
-            b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => true,
-            b']' => {
-                self.i += 1;
-                false
-            }
-            _ => false,
-        }
-    }
-
     /// Next `"key":` in the current object, positioned at its value. Returns
     /// None at the closing `}` (which it consumes).
     pub fn obj_next(&mut self) -> Option<&'a str> {

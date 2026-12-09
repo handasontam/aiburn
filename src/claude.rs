@@ -206,7 +206,7 @@ fn parse_file(path: &Path) -> Parsed {
 pub fn load(q: &Query) -> Report {
     let files: Vec<PathBuf> = claude_dirs()
         .iter()
-        .flat_map(|d| find_files(d, &["jsonl"]))
+        .flat_map(|d| find_files(d, "jsonl"))
         .collect();
     let partials: Vec<Parsed> = files.par_iter().map(|f| parse_file(f)).collect();
     // Resumed sessions can re-log the same message in another file.

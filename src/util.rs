@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::model::Agent;
 
-/// Files under `root`, recursively, whose extension is one of `exts`.
-pub fn find_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
+/// Files under `root`, recursively, with extension `ext`.
+pub fn find_files(root: &Path, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -17,12 +17,7 @@ pub fn find_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
             let path = entry.path();
             match entry.file_type() {
                 Ok(ft) if ft.is_dir() => stack.push(path),
-                Ok(ft)
-                    if ft.is_file()
-                        && path
-                            .extension()
-                            .is_some_and(|e| exts.iter().any(|x| e == *x)) =>
-                {
+                Ok(ft) if ft.is_file() && path.extension().is_some_and(|e| e == ext) => {
                     out.push(path);
                 }
                 _ => {}
@@ -200,7 +195,6 @@ impl Paint {
         let code = match agent {
             Agent::Claude => "36",
             Agent::Codex => "32",
-            Agent::Gemini => "34",
             Agent::Antigravity => "35",
         };
         self.wrap(code, s)
