@@ -9,7 +9,7 @@ use crate::json::{contains, P};
 use crate::model::{Agent, ServiceTier, Tokens, UsageRow};
 use crate::pricing::tiered_model;
 use crate::time::parse_ts;
-use crate::util::{basename, file_stem, find_jsonl, for_each_line, home};
+use crate::util::{basename, file_stem, find_files, for_each_line, home};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct RawUsage {
@@ -324,16 +324,16 @@ fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: Servi
     report
 }
 
-pub fn load(files: &[PathBuf], q: &Query) -> Report {
-    if files.is_empty() {
-        return Report::default();
-    }
+pub fn load(q: &Query) -> Report {
+    let mut files: Vec<PathBuf> = codex_dirs()
+        .iter()
+        .flat_map(|d| find_files(d, &["jsonl"]))
+        .collect();
     // A live session later archived appears twice.
-    let mut sorted: Vec<&PathBuf> = files.iter().collect();
-    sorted.sort();
+    files.sort();
     let mut seen: HashSet<String> = HashSet::new();
-    let deduped: Vec<(&PathBuf, String)> = sorted
-        .into_iter()
+    let deduped: Vec<(&PathBuf, String)> = files
+        .iter()
         .filter_map(|f| {
             let sid = session_id_of(f);
             seen.insert(sid.clone()).then_some((f, sid))
@@ -341,14 +341,12 @@ pub fn load(files: &[PathBuf], q: &Query) -> Report {
         .collect();
 
     let fallback_tier = configured_service_tier();
-    deduped
+    let mut report = deduped
         .into_par_iter()
         .map(|(f, sid)| build_report(f, sid, q, fallback_tier))
-        .reduce(Report::default, Report::merged)
-}
-
-pub fn files() -> Vec<PathBuf> {
-    codex_dirs().iter().flat_map(|d| find_jsonl(d)).collect()
+        .reduce(Report::default, Report::merged);
+    report.footer.scanned_files = files.len();
+    report
 }
 
 #[cfg(test)]

@@ -38,6 +38,14 @@ const HAIKU_5_5_LONG_CONTEXT: LongContext = LongContext {
     cache_read: 5.0,
 };
 
+/// Gemini Pro bills a whole request over 200K prompt tokens at this tier.
+const GEMINI_LONG_CONTEXT: LongContext = LongContext {
+    threshold: 200_000,
+    input: 2.0,
+    output: 1.5,
+    cache_read: 2.0,
+};
+
 const fn anthropic(input: f64, output: f64) -> Rate {
     anthropic_cached(input, output, input * 0.1)
 }
@@ -68,6 +76,19 @@ const fn openai_long(input: f64, output: f64, cache_read: f64) -> Rate {
     Rate {
         long_context: Some(OPENAI_LONG_CONTEXT),
         ..openai(input, output, cache_read)
+    }
+}
+
+/// Gemini context caching bills storage over time, not per written token, and
+/// the logs carry no write counts, so only reads are priced.
+const fn google(input: f64, output: f64, cache_read: f64) -> Rate {
+    openai(input, output, cache_read)
+}
+
+const fn google_long(input: f64, output: f64, cache_read: f64) -> Rate {
+    Rate {
+        long_context: Some(GEMINI_LONG_CONTEXT),
+        ..google(input, output, cache_read)
     }
 }
 
@@ -171,6 +192,22 @@ static TABLE: &[(&str, Rate)] = &[
     ("gpt-5.2-pro", openai(21.0, 168.0, 21.0)),
     ("gpt-5-pro", openai(15.0, 120.0, 15.0)),
     ("o3-pro", openai(20.0, 80.0, 20.0)),
+    ("gemini-4-argon", google(4.0, 20.0, 0.2)),
+    ("gemini-4-carbon", google(4.0, 20.0, 0.2)),
+    ("gemini-4-neon", google(3.0, 15.0, 0.15)),
+    ("gemini-4-hydrogen", google(1.5, 7.5, 0.075)),
+    ("gemini-3.8-flash", google(0.75, 3.75, 0.075)),
+    ("gemini-3.7-flash", google(0.75, 3.75, 0.075)),
+    ("gemini-3.6-flash", google(0.75, 3.75, 0.075)),
+    ("gemini-3.5-flash", google(1.5, 9.0, 0.15)),
+    ("gemini-3.5-flash-lite", google(0.3, 2.5, 0.03)),
+    ("gemini-3.1-pro-preview", google_long(2.0, 12.0, 0.2)),
+    ("gemini-3.1-flash-lite", google(0.25, 1.5, 0.025)),
+    ("gemini-3-pro-preview", google_long(2.0, 12.0, 0.2)),
+    ("gemini-3-flash-preview", google(0.5, 3.0, 0.05)),
+    ("gemini-2.5-pro", google_long(1.25, 10.0, 0.125)),
+    ("gemini-2.5-flash", google(0.3, 2.5, 0.03)),
+    ("gemini-2.5-flash-lite", google(0.1, 0.4, 0.01)),
 ];
 
 fn suffix(tier: ServiceTier) -> &'static str {
@@ -201,6 +238,9 @@ pub fn tiered_model(model: String, tier: ServiceTier) -> String {
 }
 
 const AUTO_REVIEW_LUNA_AT_MS: i64 = days_from_civil(2026, 7, 30) * 86_400_000;
+/// Google retired Gemini 2.5 Pro: every request since is served and billed as
+/// Gemini 3.8 Flash.
+const GEMINI_2_5_PRO_RETIRED_AT_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_000;
 /// Ultrafast promotion ends at midnight Pacific (PST, UTC−8) on 2027-03-01.
 const ULTRAFAST_LIST_AT_MS: i64 = days_from_civil(2027, 3, 1) * 86_400_000 + 8 * 3_600_000;
 
@@ -215,6 +255,7 @@ fn alias(model: &str, at_ms: i64) -> Option<&'static str> {
         // Reports keep the raw name; the model behind it changed on this date.
         "codex-auto-review" if at_ms >= AUTO_REVIEW_LUNA_AT_MS => Some("gpt-5.6-luna"),
         "codex-auto-review" => Some("gpt-5.5"),
+        "gemini-2.5-pro" if at_ms >= GEMINI_2_5_PRO_RETIRED_AT_MS => Some("gemini-3.8-flash"),
         _ => None,
     }
 }
@@ -223,11 +264,10 @@ fn find(key: &str) -> Option<(&'static str, &'static Rate)> {
     TABLE.iter().find(|(k, _)| *k == key).map(|(k, r)| (*k, r))
 }
 
+/// Aliases first, so a dated rule can redirect a model that has its own row.
 fn lookup(key: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
+    let key = alias(key, at_ms).unwrap_or(key);
     if let Some(hit) = find(key) {
-        return Some(hit);
-    }
-    if let Some(hit) = alias(key, at_ms).and_then(find) {
         return Some(hit);
     }
     TABLE
@@ -388,6 +428,18 @@ mod tests {
         assert_eq!(usd("codex-auto-review", &t, at), usd("gpt-5.6-luna", &t, 0));
     }
 
+    #[test]
+    fn gemini_2_5_pro_bills_as_3_8_flash_after_retirement() {
+        // The dated alias must win over the model's own row.
+        let t = short();
+        let at = GEMINI_2_5_PRO_RETIRED_AT_MS;
+        assert_eq!(usd("gemini-2.5-pro", &t, at - 1), 10.1375);
+        assert_eq!(
+            usd("gemini-2.5-pro", &t, at),
+            usd("gemini-3.8-flash", &t, 0)
+        );
+    }
+
     /// Every rate models.dev publishes must match the one `resolve` picks, so a
     /// missing row, a prefix match onto the wrong model, or a missing
     /// long-context tier all surface. Needs a fresh snapshot, so it is ignored
@@ -402,6 +454,11 @@ mod tests {
     fn matches_models_dev() {
         let path = std::env::var("MODELS_DEV_TSV").expect("MODELS_DEV_TSV names the jq output");
         let tsv = std::fs::read_to_string(path).expect("read MODELS_DEV_TSV");
+        // models.dev publishes today's rates, so dated rules resolve at today.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
         let mut drift = Vec::new();
         for line in tsv.lines() {
             let f: Vec<&str> = line.split('\t').collect();
@@ -416,7 +473,7 @@ mod tests {
                         .unwrap_or_else(|_| panic!("bad number in: {line}"))
                 })
             };
-            let Some(r) = resolve(model, 0) else {
+            let Some(r) = resolve(model, now_ms) else {
                 drift.push(format!("{model}: not priced"));
                 continue;
             };
@@ -429,8 +486,9 @@ mod tests {
             ];
             match provider {
                 "anthropic" => pairs.push(("cache write", r.cache_write_5m, num(cache_write_5m))),
-                // Codex logs carry no cache-write tokens, so that rate is never billed.
-                "openai" => {}
+                // Codex and Gemini logs carry no cache-write tokens, so that
+                // rate is never billed.
+                "openai" | "google" => {}
                 _ => panic!("unexpected provider in: {line}"),
             }
             // models.dev publishes no long-context tier for premium modes.

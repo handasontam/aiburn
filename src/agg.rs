@@ -84,6 +84,7 @@ pub struct Footer {
     pub unpriced_tokens: u64,
     pub unpriced_models: BTreeSet<String>,
     pub unreadable_files: usize,
+    pub scanned_files: usize,
 }
 
 #[derive(Default)]
@@ -137,6 +138,7 @@ impl Report {
         f.unpriced_tokens += other.footer.unpriced_tokens;
         f.unpriced_models.extend(other.footer.unpriced_models);
         f.unreadable_files += other.footer.unreadable_files;
+        f.scanned_files += other.footer.scanned_files;
         for (k, g) in other.groups {
             self.merge_group(k, g);
         }

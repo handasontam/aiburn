@@ -1,6 +1,8 @@
 mod agg;
+mod antigravity;
 mod claude;
 mod codex;
+mod gemini;
 mod json;
 mod model;
 mod pricing;
@@ -11,12 +13,14 @@ use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use agg::{Command, Group, Query, Report};
 use model::Agent;
 use time::Day;
 use util::{commas, cost, human, render_table, Paint};
 
-const HELP: &str = "aiburn — fast Claude Code + Codex usage & cost
+const HELP: &str = "aiburn — fast Claude Code, Codex, Gemini CLI + Antigravity usage & cost
 
 Usage:
   aiburn [command] [options]
@@ -29,8 +33,10 @@ Commands:
 Options:
   --since <YYYY-MM-DD>   Only include usage on/after this date
   --until <YYYY-MM-DD>   Only include usage on/before this date
-  --claude               Only Claude Code
+  --claude               Only Claude Code (agent flags combine)
   --codex                Only Codex
+  --gemini               Only Gemini CLI
+  --antigravity          Only Antigravity
   --all                  Show every session (session view; default: top 25)
   --exact                Full token counts instead of K/M/B/T
   --json                 Emit JSON instead of a table
@@ -44,7 +50,8 @@ struct Options {
     json: bool,
     all: bool,
     exact: bool,
-    agent: Option<Agent>,
+    /// Empty means every agent.
+    agents: BTreeSet<Agent>,
     since: Option<Day>,
     until: Option<Day>,
 }
@@ -55,7 +62,7 @@ fn parse_args() -> Result<Options, i32> {
         json: false,
         all: false,
         exact: false,
-        agent: None,
+        agents: BTreeSet::new(),
         since: None,
         until: None,
     };
@@ -70,8 +77,6 @@ fn parse_args() -> Result<Options, i32> {
             "--json" => o.json = true,
             "--all" => o.all = true,
             "--exact" => o.exact = true,
-            "--claude" => o.agent = Some(Agent::Claude),
-            "--codex" => o.agent = Some(Agent::Codex),
             "--since" => {
                 i += 1;
                 o.since = Some(date_arg(a, args.get(i))?);
@@ -88,10 +93,15 @@ fn parse_args() -> Result<Options, i32> {
                 println!("{}", env!("CARGO_PKG_VERSION"));
                 return Err(0);
             }
-            _ => {
-                eprintln!("aiburn: unknown argument \"{a}\"\n\n{HELP}");
-                return Err(1);
-            }
+            _ => match a.strip_prefix("--").and_then(Agent::parse) {
+                Some(agent) => {
+                    o.agents.insert(agent);
+                }
+                None => {
+                    eprintln!("aiburn: unknown argument \"{a}\"\n\n{HELP}");
+                    return Err(1);
+                }
+            },
         }
         i += 1;
     }
@@ -257,34 +267,30 @@ fn render_session(
 
 fn render_footer(
     report: &Report,
+    agents: &[Agent],
     exact: bool,
     elapsed_ms: u128,
-    file_count: usize,
     paint: &Paint,
 ) -> String {
     let f = &report.footer;
-    let (claude_cost, claude_tokens) = report.agent_total(Agent::Claude);
-    let (codex_cost, codex_tokens) = report.agent_total(Agent::Codex);
-    let mut lines = vec![
-        String::new(),
-        format!(
+    let width = agents.iter().map(|a| a.name().len()).max().unwrap_or(0);
+    let mut lines = vec![String::new()];
+    let mut total = 0.0;
+    for &a in agents {
+        let (c, t) = report.agent_total(a);
+        total += c;
+        lines.push(format!(
             "{}  {:>11}   {} tokens",
-            paint.cyan("Claude"),
-            cost(claude_cost),
-            tok(claude_tokens, exact)
-        ),
-        format!(
-            "{}  {:>11}   {} tokens",
-            paint.green("Codex "),
-            cost(codex_cost),
-            tok(codex_tokens, exact)
-        ),
-        format!(
-            "{}  {}",
-            paint.bold("Total "),
-            paint.bold(&format!("{:>11}", cost(claude_cost + codex_cost)))
-        ),
-    ];
+            paint.agent(a, &format!("{:<width$}", a.name())),
+            cost(c),
+            tok(t, exact)
+        ));
+    }
+    lines.push(format!(
+        "{}  {}",
+        paint.bold(&format!("{:<width$}", "Total")),
+        paint.bold(&format!("{:>11}", cost(total)))
+    ));
     if f.unpriced_tokens > 0 {
         lines.push(paint.yellow(&format!(
             "\n! {} tokens had no known pricing ({}); excluded from cost.",
@@ -293,13 +299,17 @@ fn render_footer(
         )));
     }
     if f.unreadable_files > 0 {
-        lines.push(paint.yellow(&format!(
-            "\n! {} files could not be read; their usage is missing.",
-            f.unreadable_files
-        )));
+        lines.push(paint.yellow(&format!("\n{}", unreadable_note(f.unreadable_files))));
     }
-    lines.push(paint.dim(&format!("\nScanned {file_count} files in {elapsed_ms}ms")));
+    lines.push(paint.dim(&format!(
+        "\nScanned {} files in {elapsed_ms}ms",
+        f.scanned_files
+    )));
     lines.join("\n")
+}
+
+fn unreadable_note(files: usize) -> String {
+    format!("! {files} files could not be read; their usage is missing.")
 }
 
 fn json_report(command: &str, groups: &[&Group]) -> String {
@@ -348,23 +358,15 @@ fn run() -> i32 {
     };
 
     let t0 = Instant::now();
-    let claude_files = if o.agent == Some(Agent::Codex) {
-        Vec::new()
+    let selected: Vec<Agent> = if o.agents.is_empty() {
+        Agent::ALL.to_vec()
     } else {
-        claude::files()
+        o.agents.iter().copied().collect()
     };
-    let codex_files = if o.agent == Some(Agent::Claude) {
-        Vec::new()
-    } else {
-        codex::files()
-    };
-    let file_count = claude_files.len() + codex_files.len();
-
-    let (claude_report, codex_report) = rayon::join(
-        || claude::load(&claude_files, &query),
-        || codex::load(&codex_files, &query),
-    );
-    let report: Report = claude_report.merged(codex_report);
+    let report = selected
+        .par_iter()
+        .map(|&a| load(a, &query))
+        .reduce(Report::default, Report::merged);
     let elapsed = t0.elapsed().as_millis();
 
     let stdout = std::io::stdout();
@@ -372,6 +374,9 @@ fn run() -> i32 {
 
     if report.groups.is_empty() {
         let _ = writeln!(out, "No usage found.");
+        if report.footer.unreadable_files > 0 {
+            let _ = writeln!(out, "{}", unreadable_note(report.footer.unreadable_files));
+        }
         return 0;
     }
 
@@ -388,7 +393,16 @@ fn run() -> i32 {
     }
 
     let paint = Paint::new(out.is_terminal() && std::env::var_os("NO_COLOR").is_none());
-    let _ = writeln!(out, "{}", paint.dim("aiburn · Claude Code + Codex usage\n"));
+    let used: Vec<Agent> = Agent::ALL
+        .into_iter()
+        .filter(|a| report.groups.values().any(|g| g.agent == *a))
+        .collect();
+    let names: Vec<&str> = used.iter().map(|a| a.name()).collect();
+    let _ = writeln!(
+        out,
+        "{}",
+        paint.dim(&format!("aiburn · {} usage\n", names.join(" + ")))
+    );
     match o.command {
         Command::Session => {
             let (table, note) = render_session(&groups, o.all, o.exact, &paint);
@@ -409,9 +423,18 @@ fn run() -> i32 {
     let _ = writeln!(
         out,
         "{}",
-        render_footer(&report, o.exact, elapsed, file_count, &paint)
+        render_footer(&report, &used, o.exact, elapsed, &paint)
     );
     0
+}
+
+fn load(agent: Agent, q: &Query) -> Report {
+    match agent {
+        Agent::Claude => claude::load(q),
+        Agent::Codex => codex::load(q),
+        Agent::Gemini => gemini::load(q),
+        Agent::Antigravity => antigravity::load(q),
+    }
 }
 
 fn main() {
@@ -438,6 +461,9 @@ mod tests {
     fn readme_usage_matches_help() {
         let usage = &HELP[HELP.find("Commands:").unwrap()..];
         assert!(include_str!("../README.md").contains(usage));
+        for a in Agent::ALL {
+            assert!(HELP.contains(&format!("--{} ", a.as_str())), "{a:?}");
+        }
     }
 
     #[test]

@@ -82,10 +82,14 @@ pub fn parse_ts(ts: &str) -> Option<(i64, Day)> {
         }
     }
 
-    let secs = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
-    let ms = secs * 1000 + frac;
-    let (ly, lm, ld) = local_ymd(secs);
-    Some((ms, Day(format!("{ly:04}-{lm:02}-{ld:02}"))))
+    let ms = (days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s) * 1000 + frac;
+    Some((ms, local_day(ms)))
+}
+
+/// The system-local calendar date of a Unix-epoch millisecond instant.
+pub fn local_day(ms: i64) -> Day {
+    let (y, m, d) = local_ymd(ms.div_euclid(1000));
+    Day(format!("{y:04}-{m:02}-{d:02}"))
 }
 
 pub fn iso_from_ms(ms: i64) -> String {

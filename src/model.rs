@@ -4,14 +4,39 @@ use crate::time::Day;
 pub enum Agent {
     Claude,
     Codex,
+    Gemini,
+    Antigravity,
 }
 
 impl Agent {
+    pub const ALL: [Agent; 4] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Gemini,
+        Agent::Antigravity,
+    ];
+
+    /// Also the `--<id>` flag and the JSON `agent` value.
     pub fn as_str(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Gemini => "gemini",
+            Agent::Antigravity => "antigravity",
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Gemini => "Gemini CLI",
+            Agent::Antigravity => "Antigravity",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Agent> {
+        Agent::ALL.into_iter().find(|a| a.as_str() == id)
     }
 }
 
@@ -36,9 +61,9 @@ impl ServiceTier {
 
 #[derive(Default)]
 pub struct Tokens {
-    /// Excludes cache reads, which Codex logs count as input.
+    /// Excludes cache reads, which Codex and Gemini CLI logs count as input.
     pub input: u64,
-    /// Includes Codex reasoning tokens.
+    /// Includes reasoning tokens, which bill at the output rate.
     pub output: u64,
     pub cache_write_5m: u64,
     pub cache_write_1h: u64,

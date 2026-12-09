@@ -3,13 +3,15 @@
 # Fast mode, as provider, model, input, output, cache read, cache write, then
 # the long-context tier's size, input, output and cache read (empty if none).
 # Only tool-calling, text-only models: embeddings, image and audio models never
-# show up in agent logs. OpenAI models older than Codex (2025-04-16) can't be in
-# its logs either, nor can the Daybreak cyber models Codex doesn't offer.
-[.anthropic, .openai][] as $p
+# show up in agent logs. OpenAI and Google models older than Codex (2025-04-16)
+# can't be in agent logs either, nor can the Daybreak cyber models Codex doesn't
+# offer, Google's open-weight Gemma models, or its moving `-latest` aliases.
+[.anthropic, .openai, .google][] as $p
 | $p.models[]
 | select(.tool_call and .modalities.output == ["text"])
 | select($p.id == "anthropic" or .release_date >= "2025-04-16")
 | select(.id | startswith("gpt-daybreak-") | not)
+| select($p.id != "google" or ((.id | startswith("gemini-")) and (.id | endswith("-latest") | not)))
 | .id as $id
 | (.cost.tiers // [] | map(select(.tier.type == "context")) | first) as $lc
 | ([$p.id, $id, .cost.input, .cost.output, .cost.cache_read, .cost.cache_write,

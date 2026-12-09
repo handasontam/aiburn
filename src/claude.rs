@@ -9,7 +9,7 @@ use crate::json::{contains, P};
 use crate::model::{Agent, ServiceTier, Tokens, UsageRow};
 use crate::pricing::tiered_model;
 use crate::time::parse_ts;
-use crate::util::{basename, file_stem, find_jsonl, for_each_line, home};
+use crate::util::{basename, file_stem, find_files, for_each_line, home};
 
 #[derive(Default)]
 struct Extract {
@@ -206,11 +206,16 @@ fn parse_file(path: &Path) -> Parsed {
     out
 }
 
-pub fn load(files: &[PathBuf], q: &Query) -> Report {
+pub fn load(q: &Query) -> Report {
+    let files: Vec<PathBuf> = claude_dirs()
+        .iter()
+        .flat_map(|d| find_files(d, &["jsonl"]))
+        .collect();
     let partials: Vec<Parsed> = files.par_iter().map(|f| parse_file(f)).collect();
     // Resumed sessions can re-log the same message in another file.
     let mut keyed: HashMap<String, UsageRow> = HashMap::new();
     let mut report = Report::default();
+    report.footer.scanned_files = files.len();
     for p in partials {
         report.footer.unreadable_files += p.unreadable as usize;
         for (k, row) in p.keyed {
@@ -224,10 +229,6 @@ pub fn load(files: &[PathBuf], q: &Query) -> Report {
         report.add(q, row);
     }
     report
-}
-
-pub fn files() -> Vec<PathBuf> {
-    claude_dirs().iter().flat_map(|d| find_jsonl(d)).collect()
 }
 
 #[cfg(test)]

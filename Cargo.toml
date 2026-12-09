@@ -2,7 +2,7 @@
 name = "aiburn"
 version = "0.4.10"
 edition = "2021"
-description = "Fast Claude Code + Codex usage and cost, from your local logs."
+description = "Fast Claude Code, Codex, Gemini CLI and Antigravity usage and cost, from your local logs."
 license = "MIT"
 
 [[bin]]
@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 rayon = "1"
 libc = "0.2"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [profile.release]
 opt-level = 3
