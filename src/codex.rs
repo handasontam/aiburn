@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -10,10 +10,10 @@ use crate::agg::{Query, Report};
 use crate::json::P;
 use crate::model::{Agent, ServiceTier, Tokens, UsageRow};
 use crate::pricing::tiered_model;
-use crate::time::parse_ts;
+use crate::time::{parse_ts, Day};
 use crate::util::{basename, file_stem, find_files, home, lines, map_file};
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 struct RawUsage {
     input: u64,
     cached: u64,
@@ -234,133 +234,159 @@ fn wanted_line(line: &[u8]) -> bool {
     !SKIP.iter().any(|f| f.find(head).is_some()) && WANT.iter().any(|f| f.find(line).is_some())
 }
 
-fn build_report(path: &Path, session_id: String, q: &Query, fallback_tier: ServiceTier) -> Report {
+struct Snapshot {
+    at_ms: i64,
+    date: Day,
+    total: Option<RawUsage>,
+    last: Option<RawUsage>,
+    replayed: bool,
+    model: String,
+    project: String,
+}
+
+fn snapshots(data: &[u8], fallback_tier: ServiceTier) -> impl Iterator<Item = Snapshot> + '_ {
     let mut model: Option<String> = None;
     let mut service_tier = fallback_tier;
     let mut seen_meta = false;
     let mut own_session_id = None;
     let mut replay_burst_last_ms: Option<i64> = None;
     let mut project = String::new();
-    let mut prev_total: Option<RawUsage> = None;
+    lines(data)
+        .filter(|line| wanted_line(line))
+        .filter_map(move |line| {
+            let e = parse_line(line)?;
+            if e.typ.as_deref() == Some("session_meta") {
+                if (!seen_meta && e.has_fork_parent)
+                    || (seen_meta && e.session_id != own_session_id)
+                {
+                    if let Some((ms, _)) = e.timestamp.as_deref().and_then(parse_ts) {
+                        replay_burst_last_ms = Some(ms);
+                    }
+                }
+                if !seen_meta {
+                    own_session_id = e.session_id;
+                }
+                seen_meta = true;
+                return None;
+            }
+            if e.typ.as_deref() == Some("turn_context") {
+                if let Some(m) = e.model {
+                    model = Some(m);
+                }
+                if let Some(cw) = e.cwd {
+                    project = basename(&cw);
+                }
+                return None;
+            }
+            if e.typ.as_deref() == Some("event_msg")
+                && e.payload_type.as_deref() == Some("thread_settings_applied")
+            {
+                if let Some(tier) = e.service_tier {
+                    service_tier = ServiceTier::from_name(&tier);
+                }
+                return None;
+            }
+            if e.typ.as_deref() != Some("event_msg")
+                || e.payload_type.as_deref() != Some("token_count")
+            {
+                return None;
+            }
+            let (at_ms, date) = parse_ts(e.timestamp.as_deref()?)?;
+            let replayed =
+                replay_burst_last_ms.is_some_and(|prev| at_ms - prev <= REPLAY_BURST_GAP_MS);
+            replay_burst_last_ms = replayed.then_some(at_ms);
+            if e.total.is_none() && e.last.is_none() {
+                return None;
+            }
+            Some(Snapshot {
+                at_ms,
+                date,
+                total: e.total,
+                last: e.last,
+                replayed,
+                model: tiered_model(
+                    model.clone().unwrap_or_else(|| "unknown".to_string()),
+                    service_tier,
+                ),
+                project: project.clone(),
+            })
+        })
+}
+
+fn build_report(
+    paths: &[PathBuf],
+    session_id: &str,
+    q: &Query,
+    fallback_tier: ServiceTier,
+) -> Report {
     let mut report = Report::default();
-
-    let Ok(data) = map_file(path) else {
-        report.footer.unreadable_files += 1;
-        return report;
-    };
-    for line in lines(&data) {
-        if !wanted_line(line) {
-            continue;
+    let mut prev_total = None;
+    let mut record = |s: Snapshot| {
+        // Replayed snapshots still advance the baseline for the next delta.
+        let last = event_usage(s.total, s.last, &mut prev_total);
+        if s.replayed || (last.input == 0 && last.output == 0) {
+            return;
         }
-        let Some(e) = parse_line(line) else { continue };
-
-        if e.typ.as_deref() == Some("session_meta") {
-            if (!seen_meta && e.has_fork_parent) || (seen_meta && e.session_id != own_session_id) {
-                if let Some((ms, _)) = e.timestamp.as_deref().and_then(parse_ts) {
-                    replay_burst_last_ms = Some(ms);
-                }
-            }
-            if !seen_meta {
-                own_session_id = e.session_id;
-            }
-            seen_meta = true;
-            continue;
-        }
-        if e.typ.as_deref() == Some("turn_context") {
-            if let Some(m) = e.model {
-                model = Some(m);
-            }
-            if let Some(cw) = e.cwd {
-                project = basename(&cw);
-            }
-            continue;
-        }
-        if e.typ.as_deref() == Some("event_msg")
-            && e.payload_type.as_deref() == Some("thread_settings_applied")
-        {
-            if let Some(tier) = e.service_tier {
-                service_tier = ServiceTier::from_name(&tier);
-            }
-            continue;
-        }
-        if e.typ.as_deref() != Some("event_msg") || e.payload_type.as_deref() != Some("token_count")
-        {
-            continue;
-        }
-        let Some(ts) = e.timestamp else { continue };
-        let Some((ts_ms, date)) = parse_ts(&ts) else {
-            continue;
-        };
-
-        if let Some(prev) = replay_burst_last_ms {
-            if ts_ms - prev > REPLAY_BURST_GAP_MS {
-                replay_burst_last_ms = None;
-            } else {
-                replay_burst_last_ms = Some(ts_ms);
-                if let Some(total) = e.total {
-                    prev_total = Some(total);
-                }
-                continue;
-            }
-        }
-
-        let last = event_usage(e.total, e.last, &mut prev_total);
         let cached = last.cached.min(last.input);
-        if last.input == 0 && last.output == 0 {
-            continue;
-        }
-
-        let tokens = Tokens {
-            input: last.input - cached,
-            output: last.output,
-            cache_write_5m: 0,
-            cache_write_1h: 0,
-            cache_read: cached,
-        };
-        let m = tiered_model(
-            model.clone().unwrap_or_else(|| "unknown".to_string()),
-            service_tier,
-        );
         report.add(
             q,
             UsageRow {
                 agent: Agent::Codex,
-                at_ms: ts_ms,
-                date,
-                session_id: session_id.clone(),
-                project: project.clone(),
-                model: m,
-                tokens,
+                at_ms: s.at_ms,
+                date: s.date,
+                session_id: session_id.to_string(),
+                project: s.project,
+                model: s.model,
+                tokens: Tokens {
+                    input: last.input - cached,
+                    output: last.output,
+                    cache_read: cached,
+                    ..Default::default()
+                },
             },
         );
-    }
+    };
 
+    // A live rollout and its archive can overlap without either being complete.
+    // Merge before differencing counters. Only multi-file sessions need buffering.
+    let mut sources = HashMap::new();
+    let mut merged = Vec::new();
+    let mut unreadable = 0;
+    for (source, path) in paths.iter().enumerate() {
+        let Ok(data) = map_file(path) else {
+            unreadable += 1;
+            continue;
+        };
+        let events = snapshots(&data, fallback_tier);
+        if paths.len() == 1 {
+            events.for_each(&mut record);
+        } else {
+            merged.extend(events.filter(|s| {
+                // Keep repetitions within a file. Live context wins on overlap.
+                let key = (s.at_ms, s.total, s.last);
+                *sources.entry(key).or_insert(source) == source
+            }));
+        }
+    }
+    merged.sort_by_key(|s| s.at_ms);
+    merged.into_iter().for_each(record);
+    report.footer.scanned_files = paths.len();
+    report.footer.unreadable_files = unreadable;
     report
 }
 
 pub fn load(q: &Query) -> Report {
-    let mut files: Vec<PathBuf> = codex_dirs()
-        .iter()
-        .flat_map(|d| find_files(d, "jsonl"))
-        .collect();
-    // A live session later archived appears twice.
-    files.sort();
-    let mut seen: HashSet<String> = HashSet::new();
-    let deduped: Vec<(&PathBuf, String)> = files
-        .iter()
-        .filter_map(|f| {
-            let sid = session_id_of(f);
-            seen.insert(sid.clone()).then_some((f, sid))
-        })
-        .collect();
-
+    let mut sessions: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for dir in codex_dirs() {
+        for path in find_files(&dir, "jsonl") {
+            sessions.entry(session_id_of(&path)).or_default().push(path);
+        }
+    }
     let fallback_tier = configured_service_tier();
-    let mut report = deduped
+    sessions
         .into_par_iter()
-        .map(|(f, sid)| build_report(f, sid, q, fallback_tier))
-        .reduce(Report::default, Report::merged);
-    report.footer.scanned_files = files.len();
-    report
+        .map(|(sid, paths)| build_report(&paths, &sid, q, fallback_tier))
+        .reduce(Report::default, Report::merged)
 }
 
 #[cfg(test)]
@@ -448,7 +474,12 @@ mod tests {
             since: None,
             until: None,
         };
-        let report = build_report(&path, session_id_of(&path), &q, ServiceTier::Standard);
+        let report = build_report(
+            std::slice::from_ref(&path),
+            &session_id_of(&path),
+            &q,
+            ServiceTier::Standard,
+        );
         let _ = std::fs::remove_file(&path);
         report
     }
@@ -555,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_deltas_span_archived_and_live_files_before_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live.jsonl");
+        let archive = dir.path().join("archive.jsonl");
+        let total = |ts, input| {
+            format!(
+                r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input}}}}}}}}}"#
+            )
+        };
+        fs::write(&archive, total("2026-01-01T12:00:00Z", 100)).unwrap();
+        fs::write(&live, total("2026-01-05T12:00:00Z", 350)).unwrap();
+        let q = Query {
+            command: Command::Daily,
+            since: Day::parse("2026-01-03"),
+            until: None,
+        };
+        let report = build_report(&[live, archive], "run", &q, ServiceTier::Standard);
+        assert_eq!(report.agent_total(Agent::Codex).1, 250);
+    }
+
+    #[test]
     fn unreadable_file_is_counted_not_ignored() {
         let path = std::env::temp_dir().join("aiburn-test-does-not-exist.jsonl");
         let q = Query {
@@ -562,7 +614,7 @@ mod tests {
             since: None,
             until: None,
         };
-        let report = build_report(&path, "x".to_string(), &q, ServiceTier::Standard);
+        let report = build_report(&[path], "x", &q, ServiceTier::Standard);
         assert_eq!(report.footer.unreadable_files, 1);
     }
 

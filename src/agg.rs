@@ -1,8 +1,7 @@
 //! Incremental aggregation. Usage records are folded into `Report` and
 //! dropped, so peak memory scales with the number of distinct groups (days /
-//! months / sessions) plus whatever a loader must hold to dedup: Codex folds
-//! each event as it is parsed; Claude first keeps one row per streamed
-//! message, so its peak is bounded by distinct messages, not events.
+//! months / sessions) plus whatever a loader must hold to dedup. Codex buffers
+//! only sessions split across files. Claude keeps one row per streamed message.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

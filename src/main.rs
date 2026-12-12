@@ -113,13 +113,7 @@ fn date_arg(flag: &str, value: Option<&String>) -> Result<Day, i32> {
 }
 
 fn short_model(m: &str) -> String {
-    let m = m.strip_prefix("claude-").unwrap_or(m);
-    match m.rsplit_once('-') {
-        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) => {
-            head.to_string()
-        }
-        _ => m.to_string(),
-    }
+    model::without_snapshot(m.strip_prefix("claude-").unwrap_or(m)).to_string()
 }
 
 fn tok(n: u64, exact: bool) -> String {
@@ -309,7 +303,13 @@ fn unreadable_note(files: usize) -> String {
     format!("! {files} files could not be read; their usage is missing.")
 }
 
-fn json_report(command: &str, groups: &[&Group]) -> String {
+fn json_report(command: Command, report: &Report) -> String {
+    let groups = report.sorted_groups(command);
+    let command = match command {
+        Command::Daily => "daily",
+        Command::Monthly => "monthly",
+        Command::Session => "session",
+    };
     let esc = json::escape;
     let arr = |v: &BTreeSet<String>| {
         v.iter()
@@ -317,15 +317,21 @@ fn json_report(command: &str, groups: &[&Group]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{{\n  \"command\": \"{command}\",\n  \"groups\": [\n"
-    ));
-    let items: Vec<String> = groups
+    let items = groups
         .iter()
         .map(|g| {
             format!(
-                "    {{\n      \"period\": \"{}\",\n      \"agent\": \"{}\",\n      \"project\": \"{}\",\n      \"models\": [{}],\n      \"input\": {},\n      \"output\": {},\n      \"cache\": {},\n      \"cost\": {:.6},\n      \"lastActive\": \"{}\"\n    }}",
+                r#"    {{
+      "period": "{}",
+      "agent": "{}",
+      "project": "{}",
+      "models": [{}],
+      "input": {},
+      "output": {},
+      "cache": {},
+      "cost": {:.6},
+      "lastActive": "{}"
+    }}"#,
                 esc(&g.period),
                 g.agent.as_str(),
                 esc(&g.project),
@@ -337,10 +343,25 @@ fn json_report(command: &str, groups: &[&Group]) -> String {
                 time::iso_from_ms(g.last_ts)
             )
         })
-        .collect();
-    out.push_str(&items.join(",\n"));
-    out.push_str("\n  ]\n}");
-    out
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let f = &report.footer;
+    format!(
+        r#"{{
+  "command": "{command}",
+  "groups": [
+{items}
+  ],
+  "warnings": {{
+    "unreadableFiles": {},
+    "unpricedTokens": {},
+    "unpricedModels": [{}]
+  }}
+}}"#,
+        f.unreadable_files,
+        f.unpriced_tokens,
+        arr(&f.unpriced_models)
+    )
 }
 
 fn run() -> i32 {
@@ -381,6 +402,11 @@ fn run() -> i32 {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
+    if o.json {
+        let _ = writeln!(out, "{}", json_report(o.command, &report));
+        return 0;
+    }
+
     if report.groups.is_empty() {
         let _ = writeln!(out, "No usage found.");
         if report.footer.unreadable_files > 0 {
@@ -390,16 +416,6 @@ fn run() -> i32 {
     }
 
     let groups = report.sorted_groups(o.command);
-
-    if o.json {
-        let command = match o.command {
-            Command::Daily => "daily",
-            Command::Monthly => "monthly",
-            Command::Session => "session",
-        };
-        let _ = writeln!(out, "{}", json_report(command, &groups));
-        return 0;
-    }
 
     let tty = out.is_terminal();
     let paint = Paint::new(tty && std::env::var_os("NO_COLOR").is_none());

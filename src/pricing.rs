@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::model::{ServiceTier, Tokens};
+use crate::model::{without_snapshot, ServiceTier, Tokens};
 use crate::time::days_from_civil;
 
 /// Rates in USD per 1,000,000 tokens.
@@ -225,12 +225,13 @@ fn suffix(tier: ServiceTier) -> &'static str {
     }
 }
 
-/// Inverse of `tiered_model`. `-ultrafast` does not end in `-fast`, so the
-/// order of the checks does not matter.
+/// The log can name a snapshot of a tier, or the loader can append a tier
+/// to a snapshot name. Both forms have the same base model.
 fn split_tier(model: &str) -> (&str, ServiceTier) {
+    let model = without_snapshot(model);
     [ServiceTier::Fast, ServiceTier::Ultrafast]
         .into_iter()
-        .find_map(|t| Some((model.strip_suffix(suffix(t))?, t)))
+        .find_map(|t| Some((without_snapshot(model.strip_suffix(suffix(t))?), t)))
         .unwrap_or((model, ServiceTier::Standard))
 }
 
@@ -257,25 +258,6 @@ const SOL_PROMO_UNTIL_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_000 + 8 * 
 /// Ultrafast promotion ends at midnight Pacific (PST, UTC−8) on 2027-03-01.
 const ULTRAFAST_LIST_AT_MS: i64 = days_from_civil(2027, 3, 1) * 86_400_000 + 8 * 3_600_000;
 
-fn alias(model: &str, at_ms: i64) -> Option<&'static str> {
-    match model {
-        "opus" => Some("claude-opus-5"),
-        "sonnet" => Some("claude-sonnet-5"),
-        "haiku" => Some("claude-haiku-4-5"),
-        // Older logs omit the capability suffix; the bare name is the flagship.
-        "gpt-6" => Some("gpt-6-astra"),
-        "gpt-5.6" | "gpt-5.6-sol" if (SOL_PROMO_FROM_MS..SOL_PROMO_UNTIL_MS).contains(&at_ms) => {
-            Some("gpt-5.6-sol-promo")
-        }
-        "gpt-5.6" => Some("gpt-5.6-sol"),
-        // Reports keep the raw name; the model behind it changed on this date.
-        "codex-auto-review" if at_ms >= AUTO_REVIEW_LUNA_AT_MS => Some("gpt-5.6-luna"),
-        "codex-auto-review" => Some("gpt-5.5"),
-        "gemini-2.5-pro" if at_ms >= GEMINI_2_5_PRO_RETIRED_AT_MS => Some("gemini-3.8-flash"),
-        _ => None,
-    }
-}
-
 /// Logs spell versions with dots or dashes (`claude-sonnet-4.5` and
 /// `claude-sonnet-4-5`, `gpt-5.6` and `gpt-5-6`); keys match either.
 fn same_name(a: &[u8], b: &[u8]) -> bool {
@@ -290,9 +272,7 @@ fn find(key: &str) -> Option<(&'static str, &'static Rate)> {
         .map(|(k, r)| (*k, r))
 }
 
-/// Aliases first, so a dated rule can redirect a model that has its own row.
-fn lookup(key: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
-    let key = alias(key, at_ms).unwrap_or(key);
+fn lookup(key: &str) -> Option<(&'static str, &'static Rate)> {
     if let Some(hit) = find(key) {
         return Some(hit);
     }
@@ -305,6 +285,29 @@ fn lookup(key: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
         .map(|(k, r)| (*k, r))
 }
 
+/// Apply date rules to the table's spelling, including for dated and preview ids.
+fn base_rate(model: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
+    let key = match model {
+        "opus" => "claude-opus-5",
+        "sonnet" => "claude-sonnet-5",
+        "haiku" => "claude-haiku-4-5",
+        // Older logs omit the capability suffix; the bare name is the flagship.
+        "gpt-6" => "gpt-6-astra",
+        m if same_name(m.as_bytes(), b"gpt-5.6") => "gpt-5.6-sol",
+        "codex-auto-review" if at_ms >= AUTO_REVIEW_LUNA_AT_MS => "gpt-5.6-luna",
+        "codex-auto-review" => "gpt-5.5",
+        m => m,
+    };
+    let hit = lookup(key)?;
+    match hit.0 {
+        "gpt-5.6-sol" if (SOL_PROMO_FROM_MS..SOL_PROMO_UNTIL_MS).contains(&at_ms) => {
+            find("gpt-5.6-sol-promo")
+        }
+        "gemini-2.5-pro" if at_ms >= GEMINI_2_5_PRO_RETIRED_AT_MS => find("gemini-3.8-flash"),
+        _ => Some(hit),
+    }
+}
+
 fn resolve(model: &str, at_ms: i64) -> Option<&'static Rate> {
     let key: Cow<str> = if model.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(model.to_ascii_lowercase())
@@ -312,7 +315,7 @@ fn resolve(model: &str, at_ms: i64) -> Option<&'static Rate> {
         Cow::Borrowed(model)
     };
     let (base, tier) = split_tier(&key);
-    let (base_key, base_rate) = lookup(base, at_ms)?;
+    let (base_key, base_rate) = base_rate(base, at_ms)?;
     let premium = |s: &str| find(&format!("{base_key}{s}"));
     let rate = match tier {
         ServiceTier::Standard => return Some(base_rate),
@@ -484,7 +487,18 @@ mod tests {
         let (from, until) = (SOL_PROMO_FROM_MS, SOL_PROMO_UNTIL_MS);
         for (name, list, promo) in [
             ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-sol-promo"),
+            ("gpt-5-6", "gpt-5.6-sol", "gpt-5.6-sol-promo"),
             ("gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.6-sol-promo"),
+            (
+                "gpt-5.6-sol-fast-20260901",
+                "gpt-5.6-sol-fast",
+                "gpt-5.6-sol-promo-fast",
+            ),
+            (
+                "GPT-5-6-SOL-20260901-fast",
+                "gpt-5.6-sol-fast",
+                "gpt-5.6-sol-promo-fast",
+            ),
             (
                 "gpt-5.6-sol-fast",
                 "gpt-5.6-sol-fast",
@@ -514,10 +528,9 @@ mod tests {
         let t = short();
         let at = GEMINI_2_5_PRO_RETIRED_AT_MS;
         assert_eq!(usd("gemini-2.5-pro", &t, at - 1), 10.1375);
-        assert_eq!(
-            usd("gemini-2.5-pro", &t, at),
-            usd("gemini-3.8-flash", &t, 0)
-        );
+        for name in ["gemini-2.5-pro", "gemini-2-5-pro-preview"] {
+            assert_eq!(usd(name, &t, at), usd("gemini-3.8-flash", &t, 0));
+        }
     }
 
     /// Every rate models.dev publishes must match the one `resolve` picks, so a

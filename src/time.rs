@@ -63,7 +63,12 @@ impl Day {
                 4 | 7 => b == b'-',
                 _ => b.is_ascii_digit(),
             });
-        shaped.then(|| Day(s.as_bytes().try_into().unwrap()))
+        if !shaped {
+            return None;
+        }
+        let day = Day(s.as_bytes().try_into().unwrap());
+        // Civil conversion normalizes overflow (e.g. April 31 becomes May 1).
+        (Day::from_number(day.number()) == day).then_some(day)
     }
 
     pub fn month(&self) -> &str {
@@ -78,6 +83,18 @@ impl Day {
     pub fn number(&self) -> i64 {
         let n = |r: std::ops::Range<usize>| self.as_str()[r].parse::<i64>().unwrap();
         days_from_civil(n(0..4), n(5..7), n(8..10))
+    }
+
+    fn from_number(days: i64) -> Day {
+        let (y, m, d) = civil_from_days(days);
+        let mut b = [b'-'; 10];
+        for (at, width, mut v) in [(0, 4, y as u32), (5, 2, m), (8, 2, d)] {
+            for k in (at..at + width).rev() {
+                b[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+        Day(b)
     }
 }
 
@@ -112,15 +129,7 @@ pub fn utc_ms(ts: &str) -> Option<i64> {
 /// The system-local calendar date of a Unix-epoch millisecond instant.
 pub fn local_day(ms: i64) -> Day {
     let secs = ms.div_euclid(1000);
-    let (y, m, d) = civil_from_days((secs + utc_offset(secs)).div_euclid(86400));
-    let mut b = [b'-'; 10];
-    for (at, width, mut v) in [(0, 4, y as u32), (5, 2, m), (8, 2, d)] {
-        for k in (at..at + width).rev() {
-            b[k] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-    }
-    Day(b)
+    Day::from_number((secs + utc_offset(secs)).div_euclid(86400))
 }
 
 pub fn iso_from_ms(ms: i64) -> String {
@@ -136,6 +145,20 @@ pub fn iso_from_ms(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_dates_respect_month_lengths_and_century_leap_years() {
+        assert!(Day::parse("2000-02-29").is_some());
+        for date in [
+            "1900-02-29",
+            "2026-00-01",
+            "2026-13-01",
+            "2026-01-00",
+            "2026-01-32",
+        ] {
+            assert!(Day::parse(date).is_none(), "{date}");
+        }
+    }
 
     #[test]
     fn fraction_digits_become_milliseconds() {

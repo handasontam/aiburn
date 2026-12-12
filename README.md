@@ -66,6 +66,8 @@ Options:
   -v, --version          Show version
 ```
 
+With `--json`, an empty report has `"groups": []`. Check `warnings.unreadableFiles` for missing files and `warnings.unpricedTokens` and `warnings.unpricedModels` for usage excluded from cost.
+
 ## What it reads
 
 Only the logs your agents already write, read in place. No network calls, no account.
