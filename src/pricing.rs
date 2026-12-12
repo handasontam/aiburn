@@ -130,6 +130,8 @@ static TABLE: &[(&str, Rate)] = &[
     ("claude-3-5-haiku", anthropic(0.8, 4.0)),
     ("claude-3-opus", anthropic(15.0, 75.0)),
     ("claude-3-haiku", anthropic(0.25, 1.25)),
+    ("gpt-6.3-astra", openai_long(8.0, 40.0, 0.4)),
+    ("gpt-6.3-astra-fast", openai_long(16.0, 80.0, 0.8)),
     ("gpt-6.2-astra", openai_long(8.0, 40.0, 0.4)),
     ("gpt-6.2-astra-fast", openai_long(16.0, 80.0, 0.8)),
     ("gpt-6.2-astra-ultrafast", openai_long(48.0, 240.0, 2.4)),
@@ -450,6 +452,18 @@ mod tests {
         );
         // A base with no premium key keeps its own rate rather than $0.
         assert_eq!(usd("gpt-5.4-nano-fast", &t, 0), usd("gpt-5.4-nano", &t, 0));
+    }
+
+    #[test]
+    fn astra_6_3_supports_fast_but_not_ultrafast() {
+        let t = short();
+        assert_eq!(usd("gpt-6.3-astra", &t, 0), 40.84);
+        assert_eq!(usd("gpt-6.3-astra-ultrafast", &t, 0), 40.84);
+        let long = Tokens {
+            input: 200_000,
+            ..t
+        };
+        assert_eq!(usd("gpt-6.3-astra-fast", &long, 0), 126.56);
     }
 
     #[test]
