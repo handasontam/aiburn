@@ -30,7 +30,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://models.dev/api.json | jq -rf .github/models-dev.jq > models-dev.tsv
+          curl -fsSL 'https://models.dev/experimental/v2.0/providers/{anthropic,openai,google}.json' | jq -rf .github/models-dev.jq > models-dev.tsv
           title='Pricing drift from models.dev'
           issue=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if MODELS_DEV_TSV=models-dev.tsv cargo test matches_models_dev -- --ignored > report.txt; then

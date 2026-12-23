@@ -98,6 +98,8 @@ const fn google_long(input: f64, output: f64, cache_read: f64) -> Rate {
 /// Gemini keys leave out `-preview` so the prefix rule covers preview ids and
 /// Antigravity's effort and `-thinking` suffixes alike.
 static TABLE: &[(&str, Rate)] = &[
+    ("claude-opus-5-6", anthropic_cached(4.0, 20.0, 0.2)),
+    ("claude-opus-5-6-fast", anthropic_cached(8.0, 40.0, 0.4)),
     ("claude-opus-5-5", anthropic_cached(4.0, 20.0, 0.2)),
     ("claude-opus-5-5-fast", anthropic_cached(8.0, 40.0, 0.4)),
     ("claude-opus-5", anthropic(5.0, 25.0)),
@@ -113,6 +115,7 @@ static TABLE: &[(&str, Rate)] = &[
     ("claude-fable-5-2-fast", anthropic_cached(16.0, 80.0, 0.4)),
     ("claude-fable-5-1", anthropic_cached(10.0, 50.0, 0.25)),
     ("claude-fable-5", anthropic(10.0, 50.0)),
+    ("claude-sonnet-5-6", anthropic_cached(2.0, 10.0, 0.1)),
     ("claude-sonnet-5-5", anthropic_cached(2.0, 10.0, 0.1)),
     ("claude-sonnet-5", anthropic(2.0, 10.0)),
     ("claude-sonnet-4-6", anthropic(3.0, 15.0)),
@@ -200,11 +203,14 @@ static TABLE: &[(&str, Rate)] = &[
     ("o3-pro", openai(20.0, 80.0, 20.0)),
     ("gemini-4-argon", google(4.0, 20.0, 0.2)),
     ("gemini-4-carbon", google(4.0, 20.0, 0.2)),
+    ("gemini-4-promo", google(2.0, 10.0, 0.1)),
     ("gemini-4-neon", google(3.0, 15.0, 0.15)),
     ("gemini-4-hydrogen", google(1.5, 7.5, 0.075)),
-    ("gemini-3.8-flash", google(0.75, 3.75, 0.075)),
-    ("gemini-3.7-flash", google(0.75, 3.75, 0.075)),
-    ("gemini-3.6-flash", google(0.75, 3.75, 0.075)),
+    ("gemini-helium", google(1.5, 7.5, 0.075)),
+    ("gemini-3.8-flash", google(1.5, 7.5, 0.15)),
+    ("gemini-3.7-flash", google(1.5, 7.5, 0.15)),
+    ("gemini-3.6-flash", google(1.5, 7.5, 0.15)),
+    ("gemini-flash-promo", google(0.75, 3.75, 0.075)),
     ("gemini-3.5-flash", google(1.5, 9.0, 0.15)),
     ("gemini-3.5-flash-lite", google(0.3, 2.5, 0.03)),
     ("gemini-3.1-pro", google_long(2.0, 12.0, 0.2)),
@@ -255,8 +261,38 @@ const GEMINI_2_5_PRO_RETIRED_AT_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_
 /// Ultrafast promotion: PDT (UTC−7) in August, PST (UTC−8) in December.
 const SOL_PROMO_FROM_MS: i64 = days_from_civil(2026, 8, 22) * 86_400_000 + 7 * 3_600_000;
 const SOL_PROMO_UNTIL_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_000 + 8 * 3_600_000;
+/// Google halved Gemini 3.6 Flash when it launched 3.7 Flash at that price, and
+/// 3.8 Flash launched at it too. The end date is Google's; the start is the
+/// announcement's. Midnight Pacific is assumed here and below.
+const FLASH_PROMO_FROM_MS: i64 = days_from_civil(2026, 8, 13) * 86_400_000 + 7 * 3_600_000;
+const FLASH_PROMO_UNTIL_MS: i64 = days_from_civil(2027, 1, 1) * 86_400_000 + 8 * 3_600_000;
+/// Google routes Gemini 3.5 Flash to 3.6 Flash and bills it as that.
+const GEMINI_3_5_FLASH_RETIRED_AT_MS: i64 =
+    days_from_civil(2026, 10, 8) * 86_400_000 + 7 * 3_600_000;
+/// Gemini 4 Argon and Carbon launched at half price through 2026-11-30.
+const GEMINI_4_PROMO_UNTIL_MS: i64 = days_from_civil(2026, 12, 1) * 86_400_000 + 8 * 3_600_000;
 /// Ultrafast promotion ends at midnight Pacific (PST, UTC−8) on 2027-03-01.
 const ULTRAFAST_LIST_AT_MS: i64 = days_from_civil(2027, 3, 1) * 86_400_000 + 8 * 3_600_000;
+
+/// The key whose rates `key` was billed at on that date, if not its own.
+fn billed_as(key: &str, at_ms: i64) -> Option<&'static str> {
+    match key {
+        "gpt-5.6-sol" if (SOL_PROMO_FROM_MS..SOL_PROMO_UNTIL_MS).contains(&at_ms) => {
+            Some("gpt-5.6-sol-promo")
+        }
+        "gemini-4-argon" | "gemini-4-carbon" if at_ms < GEMINI_4_PROMO_UNTIL_MS => {
+            Some("gemini-4-promo")
+        }
+        "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash"
+            if (FLASH_PROMO_FROM_MS..FLASH_PROMO_UNTIL_MS).contains(&at_ms) =>
+        {
+            Some("gemini-flash-promo")
+        }
+        "gemini-3.5-flash" if at_ms >= GEMINI_3_5_FLASH_RETIRED_AT_MS => Some("gemini-3.6-flash"),
+        "gemini-2.5-pro" if at_ms >= GEMINI_2_5_PRO_RETIRED_AT_MS => Some("gemini-3.8-flash"),
+        _ => None,
+    }
+}
 
 /// Logs spell versions with dots or dashes (`claude-sonnet-4.5` and
 /// `claude-sonnet-4-5`, `gpt-5.6` and `gpt-5-6`); keys match either.
@@ -286,6 +322,7 @@ fn lookup(key: &str) -> Option<(&'static str, &'static Rate)> {
 }
 
 /// Apply date rules to the table's spelling, including for dated and preview ids.
+/// Rules chain: a retired model bills at its replacement's promotion.
 fn base_rate(model: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
     let key = match model {
         "opus" => "claude-opus-5",
@@ -298,14 +335,11 @@ fn base_rate(model: &str, at_ms: i64) -> Option<(&'static str, &'static Rate)> {
         "codex-auto-review" => "gpt-5.5",
         m => m,
     };
-    let hit = lookup(key)?;
-    match hit.0 {
-        "gpt-5.6-sol" if (SOL_PROMO_FROM_MS..SOL_PROMO_UNTIL_MS).contains(&at_ms) => {
-            find("gpt-5.6-sol-promo")
-        }
-        "gemini-2.5-pro" if at_ms >= GEMINI_2_5_PRO_RETIRED_AT_MS => find("gemini-3.8-flash"),
-        _ => Some(hit),
+    let mut hit = lookup(key)?;
+    while let Some(key) = billed_as(hit.0, at_ms) {
+        hit = find(key)?;
     }
+    Some(hit)
 }
 
 fn resolve(model: &str, at_ms: i64) -> Option<&'static Rate> {
@@ -523,13 +557,40 @@ mod tests {
     }
 
     #[test]
-    fn gemini_2_5_pro_bills_as_3_8_flash_after_retirement() {
-        // The dated alias must win over the model's own row.
+    fn gemini_rates_change_on_their_dates() {
+        // Antigravity's effort suffix must not dodge a dated rule.
         let t = short();
-        let at = GEMINI_2_5_PRO_RETIRED_AT_MS;
-        assert_eq!(usd("gemini-2.5-pro", &t, at - 1), 10.1375);
-        for name in ["gemini-2.5-pro", "gemini-2-5-pro-preview"] {
-            assert_eq!(usd(name, &t, at), usd("gemini-3.8-flash", &t, 0));
+        for (name, at, before, after) in [
+            ("gemini-3.6-flash-high", FLASH_PROMO_FROM_MS, 7.665, 3.8325),
+            ("gemini-3.8-flash-high", FLASH_PROMO_UNTIL_MS, 3.8325, 7.665),
+            (
+                "gemini-3.5-flash",
+                GEMINI_3_5_FLASH_RETIRED_AT_MS,
+                9.165,
+                3.8325,
+            ),
+            (
+                "gemini-2.5-pro",
+                GEMINI_2_5_PRO_RETIRED_AT_MS,
+                10.1375,
+                3.8325,
+            ),
+            // A retired model follows its replacement off the promotion.
+            (
+                "gemini-2-5-pro-preview",
+                FLASH_PROMO_UNTIL_MS,
+                3.8325,
+                7.665,
+            ),
+            (
+                "gemini-4-carbon-high",
+                GEMINI_4_PROMO_UNTIL_MS,
+                10.21,
+                20.42,
+            ),
+        ] {
+            assert_eq!(usd(name, &t, at - 1), before, "{name}");
+            assert_eq!(usd(name, &t, at), after, "{name}");
         }
     }
 
@@ -539,7 +600,7 @@ mod tests {
     /// here and run daily by `pricing-drift.yml`; locally:
     ///
     /// ```sh
-    /// curl -fsSL https://models.dev/api.json | jq -rf .github/models-dev.jq > /tmp/models-dev.tsv
+    /// curl -fsSL 'https://models.dev/experimental/v2.0/providers/{anthropic,openai,google}.json' | jq -rf .github/models-dev.jq > /tmp/models-dev.tsv
     /// MODELS_DEV_TSV=/tmp/models-dev.tsv cargo test matches_models_dev -- --ignored
     /// ```
     #[test]
@@ -578,34 +639,33 @@ mod tests {
                 ("cache read", r.cache_read, num(cache_read)),
             ];
             match provider {
-                "anthropic" => pairs.push(("cache write", r.cache_write_5m, num(cache_write_5m))),
+                "anthropic" | "google" => {
+                    pairs.push(("cache write", r.cache_write_5m, num(cache_write_5m)))
+                }
                 // Codex logs carry no cache-write tokens, so OpenAI's write
-                // rate is never billed; Gemini bills cache storage, not writes.
-                "openai" | "google" => {}
+                // rate is never billed.
+                "openai" => {}
                 _ => panic!("unexpected provider in: {line}"),
             }
-            // models.dev publishes no long-context tier for premium modes.
-            if split_tier(model).1 == ServiceTier::Standard {
-                match (r.long_context, num(lc_size)) {
-                    (None, None) => {}
-                    (Some(_), None) => {
-                        drift.push(format!("{model}: long-context tier, models.dev has none"))
-                    }
-                    (None, Some(_)) => {
-                        drift.push(format!("{model}: no long-context tier, models.dev has one"))
-                    }
-                    (Some(lc), size) => {
-                        pairs.extend([
-                            ("long-context threshold", lc.threshold as f64, size),
-                            ("long-context input", r.input * lc.input, num(lc_input)),
-                            ("long-context output", r.output * lc.output, num(lc_output)),
-                            (
-                                "long-context cache read",
-                                r.cache_read * lc.cache_read,
-                                num(lc_cache_read),
-                            ),
-                        ]);
-                    }
+            match (r.long_context, num(lc_size)) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    drift.push(format!("{model}: long-context tier, models.dev has none"))
+                }
+                (None, Some(_)) => {
+                    drift.push(format!("{model}: no long-context tier, models.dev has one"))
+                }
+                (Some(lc), size) => {
+                    pairs.extend([
+                        ("long-context threshold", lc.threshold as f64, size),
+                        ("long-context input", r.input * lc.input, num(lc_input)),
+                        ("long-context output", r.output * lc.output, num(lc_output)),
+                        (
+                            "long-context cache read",
+                            r.cache_read * lc.cache_read,
+                            num(lc_cache_read),
+                        ),
+                    ]);
                 }
             }
             for (what, ours, theirs) in pairs {
